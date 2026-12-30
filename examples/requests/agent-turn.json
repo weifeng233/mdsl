@@ -1,0 +1,22 @@
+{
+  "_comment": "规范请求样例：agent 工具轮 + 显式缓存断点 + effort 推理。",
+  "model": "anthropic/claude-opus-4-6",
+  "system": "You are a coding assistant.",
+  "messages": [
+    { "role": "user", "content": [{ "type": "text", "text": "List files in /tmp" }] },
+    { "role": "assistant", "content": [
+        { "type": "reasoning", "text": "I should call ls.", "payload": "sig-abc" },
+        { "type": "tool_call", "id": "toolu_1", "name": "ls", "input": { "path": "/tmp" } }
+    ] },
+    { "role": "tool", "content": [
+        { "type": "tool_result", "tool_use_id": "toolu_1", "content": "a.txt\nb.txt" }
+    ] }
+  ],
+  "max_output": 4096,
+  "reasoning": { "effort": "high" },
+  "sampling": { "temperature": 1.0 },
+  "tools": [
+    { "name": "ls", "description": "list files", "parameters": { "type": "object", "properties": { "path": { "type": "string" } } } }
+  ],
+  "cache": { "breakpoints": 2, "ttl": "1h" }
+}

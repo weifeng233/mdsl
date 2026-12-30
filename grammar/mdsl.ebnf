@@ -1,0 +1,88 @@
+; MDSL — EBNF grammar (ISO/IEC 14977 style)
+; 词法与语法合一描述；checker/reference implementation 以此为权威契约。
+
+(* ============ Lexical ============ *)
+letter        = "A" | "B" | "C" | "D" | "E" | "F" | "G" | "H" | "I" | "J"
+              | "K" | "L" | "M" | "N" | "O" | "P" | "Q" | "R" | "S" | "T"
+              | "U" | "V" | "W" | "X" | "Y" | "Z"
+              | "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j"
+              | "k" | "l" | "m" | "n" | "o" | "p" | "q" | "r" | "s" | "t"
+              | "u" | "v" | "w" | "x" | "y" | "z" ;
+digit         = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+ident_start   = letter | "_" ;
+ident_char    = letter | digit | "_" | "." ;      (* 键路径含 "." *)
+unit_char     = letter ;
+
+number        = digit , { digit | "_" } , [ "." , digit , { digit } ] ;
+quantity      = number , [ unit_char , { unit_char } ] ;   (* 同行内允许空格 *)
+money         = "$" , number ;
+
+string        = '"' , { string_char | escape } , '"' ;
+string_char   = ? any char except '"', '\', newline ? ;
+escape        = "\\" , ( '"' | "\" | "/" | "n" | "t" | "r" | "u" , hexdigit , hexdigit , hexdigit , hexdigit ) ;
+
+comment       = "#" , { any_char_no_newline } , newline
+              | "//" , { any_char_no_newline } , newline ;
+doc_comment   = "///" , { any_char_no_newline } , newline ;
+
+(* ============ Syntax ============ *)
+document      = { doc_comment , item | item } ;
+item          = import_decl | enum_decl | protocol_decl | model_decl
+              | policy_decl | registry_decl | constraint_decl ;
+
+import_decl   = "import" , string , [ "as" , identifier ] ;
+enum_decl     = "enum" , identifier , "{" , [ identifier , { "," , identifier } ] , "}" ;
+registry_decl = "registry" , string , "{" , { nested } , "}" ;
+
+model_decl    = "model" , string , "{" , { model_item } , "}" ;
+model_item    = doc_comment , statement
+              | statement
+              | "protocols" , ":" , list ;
+statement     = ( identifier | path ) , ":" , value ;
+
+policy_decl   = "policy" , string , "{" , { nested } , "}" ;
+constraint_decl = "constraint" , string , "{" , { nested } , "}" ;
+protocol_decl = "protocol" , identifier , "{" , { protocol_item } , "}" ;
+protocol_item = doc_comment , statement
+              | "convert" , "from" , identifier , "{" , { conv_entry } , "}"
+              | statement ;
+
+conv_entry    = "bind"   , string , "->" , string , [ "{" , { nested } , "}" ]
+              | "map"    , string , "->" , string , [ "{" , { nested } , "}" ]
+              | "rename" , string , "->" , string , [ "{" , { nested } , "}" ]
+              | "drop"   , string , [ "{" , { nested } , "}" ]
+              | "lossy"  , string , [ "{" , { nested } , "}" ] ;
+
+nested        = doc_comment , block
+              | ( identifier | path ) , ":" , value
+              | "constraints" , "{" , { nested } , "}" ;
+block         = identifier , "{" , { nested } , "}" ;
+
+path          = identifier , { "." , identifier } ;
+identifier    = ident_start , { ident_char } ;
+
+(* ---- values ---- *)
+value         = expression ;
+
+expression    = or_expr ;
+or_expr       = and_expr , { "||" , and_expr } ;
+and_expr      = not_expr , { "&&" , not_expr } ;
+not_expr      = "!" , not_expr | cmp_expr ;
+cmp_expr      = primary , [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" | "in" ) , primary ] ;
+primary       = "(" , expression , ")"
+              | path
+              | literal
+              | list
+              | map ;
+literal       = string | money | quantity | number | boolean ;
+boolean       = "true" | "false" ;
+list          = "[" , [ expression , { "," , expression } ] , "]" ;
+map           = "{" , [ map_entry , { "," , map_entry } ] , "}" ;
+map_entry     = ( identifier | string ) , ":" , expression ;
+
+(* ---- notes -=========== *)
+(* 1. 同一 key 在节内重复出现且首字段为 "rule"/"when"/"match" 等条件键时，
+      收集为条件列表（IR t:"rules"），按序取首条匹配；其余重复 key 后者覆盖前者。 *)
+(* 2. 键路径 "a.b.c: v" 与嵌套 "a { b { c: v } }" IR 等价。 *)
+(* 3. quantity 的 number 与 unit 之间允许空白，但不得跨行、不得被 "," ",""]" "}" ":" 分隔。 *)
+(* 4. 缩进仅为可读性，无语义；块以大括号界定。 *)

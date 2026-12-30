@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mdsl.dev/schema/0.1/mdsl.schema.json",
+  "title": "MDSL Intermediate Representation",
+  "description": ".mdsl 文件编译后的规范 IR。值对象统一为带类型的标量（t/v/unit/cur），见 spec/07-ir.md。",
+  "type": "object",
+  "required": ["mdsl_version", "protocols", "models"],
+  "additionalProperties": false,
+  "properties": {
+    "mdsl_version": { "type": "string", "const": "0.1" },
+    "documents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path"],
+        "properties": {
+          "path": { "type": "string" },
+          "doc": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "enums": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["values"],
+        "properties": { "values": { "type": "array", "items": { "type": "string" } } }
+      }
+    },
+    "protocols": { "$ref": "#/$defs/protocolMap" },
+    "models": { "$ref": "#/$defs/modelMap" },
+    "policies": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/node" }
+    },
+    "registries": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/node" }
+    },
+    "constraints": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/constraint" }
+    }
+  },
+
+  "$defs": {
+    "node": {
+      "description": "通用 MDSL 值节点",
+      "oneOf": [
+        { "$ref": "#/$defs/scalar" },
+        { "$ref": "#/$defs/list" },
+        { "$ref": "#/$defs/map" },
+        { "$ref": "#/$defs/expr" },
+        { "$ref": "#/$defs/rules" }
+      ]
+    },
+    "scalar": {
+      "type": "object",
+      "required": ["t", "v"],
+      "properties": {
+        "t": { "enum": ["int", "float", "str", "id", "bool", "qty", "money"] },
+        "v": {},
+        "unit": { "type": "string" },
+        "cur": { "type": "string" }
+      }
+    },
+    "list": {
+      "type": "object",
+      "required": ["t", "v"],
+      "properties": { "t": { "const": "list" }, "v": { "type": "array", "items": { "$ref": "#/$defs/node" } } }
+    },
+    "map": {
+      "type": "object",
+      "required": ["t", "v"],
+      "properties": {
+        "t": { "const": "map" },
+        "v": { "type": "object", "additionalProperties": { "$ref": "#/$defs/node" } }
+      }
+    },
+    "expr": {
+      "type": "object",
+      "required": ["t"],
+      "properties": {
+        "t": { "enum": ["and", "or", "not", "cmp", "in"] },
+        "op": { "type": "string" },
+        "l": { "$ref": "#/$defs/node" },
+        "r": { "$ref": "#/$defs/node" }
+      }
+    },
+    "rules": {
+      "description": "条件列表：按序匹配，第一条命中的生效（spec/04.3）",
+      "type": "object",
+      "required": ["t", "v"],
+      "properties": {
+        "t": { "const": "rules" },
+        "v": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": { "match": { "$ref": "#/$defs/node" }, "body": { "$ref": "#/$defs/map" } }
+          }
+        }
+      }
+    },
+
+    "modelMap": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/model" }
+    },
+    "model": {
+      "type": "object",
+      "required": ["id", "protocols"],
+      "properties": {
+        "id": { "type": "string" },
+        "doc": { "type": ["string", "null"] },
+        "vendor": { "type": "string" },
+        "family": { "type": "string" },
+        "aliases": { "$ref": "#/$defs/list" },
+        "expires": { "type": "string" },
+        "base": { "type": ["string", "null"] },
+        "plan": { "type": "string" },
+        "notes": { "type": "string" },
+        "protocols": { "$ref": "#/$defs/list" },
+        "protocol_overrides": { "$ref": "#/$defs/map" },
+        "capabilities": { "$ref": "#/$defs/map" },
+        "limits": { "$ref": "#/$defs/map" },
+        "reasoning": { "$ref": "#/$defs/map" },
+        "caching": { "$ref": "#/$defs/map" },
+        "echo": { "$ref": "#/$defs/map" },
+        "usage": { "$ref": "#/$defs/map" },
+        "features": { "$ref": "#/$defs/map" },
+        "stop_reasons": { "$ref": "#/$defs/map" },
+        "constraints": { "$ref": "#/$defs/map" },
+        "source": {
+          "type": "object",
+          "properties": { "file": { "type": "string" }, "line": { "type": "integer" } }
+        }
+      }
+    },
+
+    "protocolMap": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/protocol" }
+    },
+    "protocol": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string" },
+        "doc": { "type": ["string", "null"] },
+        "endpoint": { "type": "string" },
+        "auth": { "type": "string" },
+        "stream": { "type": "string" },
+        "notes": { "type": "string" },
+        "request_fields": { "$ref": "#/$defs/map" },
+        "response_fields": { "$ref": "#/$defs/map" },
+        "usage_fields": { "$ref": "#/$defs/map" },
+        "stop_reasons": { "$ref": "#/$defs/map" },
+        "reasoning_output": { "$ref": "#/$defs/map" },
+        "stream_events": { "$ref": "#/$defs/map" },
+        "convert": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["from", "entries"],
+            "properties": {
+              "from": { "type": "string" },
+              "note": { "type": ["string", "null"] },
+              "entries": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["kind", "src"],
+                  "properties": {
+                    "kind": { "enum": ["bind", "map", "rename", "drop", "lossy"] },
+                    "src": { "type": "string" },
+                    "dst": { "type": "string" },
+                    "attrs": { "$ref": "#/$defs/map" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+
+    "constraint": {
+      "type": "object",
+      "required": ["target", "assert"],
+      "properties": {
+        "doc": { "type": ["string", "null"] },
+        "target": { "enum": ["model", "session", "request"] },
+        "when": { "$ref": "#/$defs/node" },
+        "unless": { "$ref": "#/$defs/node" },
+        "assert": { "$ref": "#/$defs/node" },
+        "severity": { "enum": ["error", "warning"] },
+        "code": { "type": "string" }
+      }
+    }
+  }
+}

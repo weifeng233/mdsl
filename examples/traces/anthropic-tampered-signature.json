@@ -1,0 +1,50 @@
+{
+  "_comment": "反面教材：把 thinking block 的 signature 改掉了 —— Anthropic 要求逐字节一致（P303）。",
+  "model": "anthropic/claude-opus-4-6",
+  "turns": [
+    {
+      "request": {
+        "system": "You are a coding agent.",
+        "messages": [{ "role": "user", "content": [{ "type": "text", "text": "fix the bug" }] }],
+        "max_output": 8000,
+        "reasoning": { "effort": "high" },
+        "tools": [{ "name": "grep", "description": "search", "parameters": { "type": "object" } }],
+        "cache": { "breakpoints": 2 },
+        "tokens_est": 8000
+      },
+      "response": {
+        "reasoning_units": 1,
+        "reasoning_unit_hashes": ["sha256:original"],
+        "had_function_call": true,
+        "finish_reason": "tool_use",
+        "usage": { "input_tokens": 8000, "output_tokens": 2000, "cache_creation_input_tokens": 8000 }
+      }
+    },
+    {
+      "request": {
+        "system": "You are a coding agent. Be concise.",
+        "messages": [
+          { "role": "user", "content": [{ "type": "text", "text": "fix the bug" }] },
+          { "role": "assistant", "content": [
+              { "type": "reasoning", "text": "先搜索。", "payload": "sig-EDITED" },
+              { "type": "tool_call", "id": "t1", "name": "grep", "input": {} }
+          ] },
+          { "role": "tool", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "found" }] }
+        ],
+        "max_output": 8000,
+        "reasoning": { "effort": "high" },
+        "reasoning_units_echoed": 1,
+        "reasoning_unit_hashes": ["sha256:tampered"],
+        "tools": [{ "name": "grep", "description": "search", "parameters": { "type": "object" } }],
+        "cache": { "breakpoints": 2 },
+        "tokens_est": 8600
+      },
+      "response": {
+        "reasoning_units": 1,
+        "had_function_call": true,
+        "finish_reason": "tool_use",
+        "usage": { "input_tokens": 600, "output_tokens": 1500, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 8600 }
+      }
+    }
+  ]
+}

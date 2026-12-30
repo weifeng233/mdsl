@@ -1,0 +1,83 @@
+# qwen.mdsl — 阿里 DashScope 通义千问契约
+# dateline: 2026-12-30（help.aliyun.com/zh/model-studio）
+# 关键事实：qwen4-max 中 thinking_budget 与 reasoning_effort 互斥不可同时传入；
+# 显式缓存（cache_control:ephemeral）与隐式缓存单请求互斥。
+
+model "alibaba/qwen4-max" {
+    doc: "Qwen4 Max。1M 上下文，131K 输出；混合思考；reasoning_effort 与 thinking_budget 互斥。"
+    vendor: "Alibaba"
+    family: "qwen4"
+    protocols: [OpenAIChatCompletions, OpenAIResponses]
+
+    capabilities {
+        input {
+            text: true
+            image: { sources: [base64, url] }
+            video: { in: true, sources: [url] }
+            file:  { pdf: false }
+        }
+        output { text: true }
+        tools  { functions: { parallel: true, strict: false } }
+        features { batch: true, logprobs: false, seed: true }
+    }
+
+    limits { context: 1_000_000 tokens, max_output: 131_072 tokens,
+             reasoning_counts_toward_output: true }
+
+    reasoning {
+        control: [toggle, effort]
+        levels: [none, minimal, low, medium, high, xhigh]
+        level_mapping: { none: none, minimal: low, low: low, medium: high, high: high, xhigh: max, max: max }
+        default_level: high
+        disable: allowed
+        budget: { min: 1, max: 262_144 }
+        visible: { reasoning_content: true }
+        usage_field: "usage.completion_tokens_details.reasoning_tokens"
+    }
+
+    caching {
+        mode: both
+        implicit: { min_prefix: 1_024 tokens, guarantee: none, note: "无法关闭；达到长度≠命中" }
+        explicit: {
+            kind: breakpoint
+            marker: "cache_control"
+            marker_at: content_block
+            marker_shape: "{ type: \"ephemeral\" }"
+            scopes: [messages]
+            max_breakpoints: 4
+            lookback_window: 20
+            ttl: ["5m"]
+            ttl_refresh_on_hit: true
+            pricing: { write: 1.25x, read: 0.1x }
+        }
+        mutex: [implicit, explicit]
+        isolation: account
+        usage_fields: { cached: "usage.prompt_tokens_details.cached_tokens",
+                        written: "usage.cache_creation_input_tokens" }
+    }
+
+    echo {
+        unit: reasoning_content
+        rule: recommended, when: any_turn, scope: all_history
+        signature: none
+        counts_as_input: true
+        state: stateless
+    }
+}
+
+model "alibaba/qwen3-8-flash" {
+    doc: "Qwen3.8 Flash。1M 上下文，32K 输出；混合思考轻量级。"
+    vendor: "Alibaba"
+    family: "qwen3.8"
+    base: "alibaba/qwen4-max"
+    aliases: ["qwen3.8-flash"]
+    protocols: [OpenAIChatCompletions, OpenAIResponses]
+    limits { context: 1_000_000 tokens, max_output: 32_768 tokens }
+    reasoning {
+        control: [toggle, effort]
+        levels: [low, medium, high]
+        default_level: medium
+        disable: allowed
+        budget: { min: 1, max: 32_768 }
+    }
+}

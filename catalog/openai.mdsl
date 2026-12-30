@@ -1,0 +1,125 @@
+# openai.mdsl — OpenAI 模型契约
+# dateline: 2026-12-30（developers.openai.com）
+# 注意：Chat Completions 与 Responses 两套 API 的能力差异在本文件用 protocol_overrides 表达。
+
+model "openai/gpt-6-3-astra" {
+    doc: "GPT-6.3 Astra。1.05M 窗口（922K 输入 / 128K 输出）；原生多模态含音视频；reasoning 不可关。"
+    vendor: "OpenAI"
+    family: "gpt-6.3"
+    protocols: [OpenAIChatCompletions, OpenAIResponses]
+    aliases: ["gpt-6.3-astra", "gpt-6-astra"]
+
+    capabilities {
+        input {
+            text: true
+            image: { formats: [jpeg, png, gif, webp], sources: [base64, url, file_id] }
+            audio: { in: true, formats: [audio_any, wav] }
+            video: { in: true, formats: [video_any] }
+            file:  { pdf: true, kinds: [txt, md, json, html, xml, csv, docx, xlsx, pptx], sources: [base64, file_id, file_url] }
+        }
+        output { text: true }
+        tools {
+            functions: { parallel: true, strict: true, choice: [auto, none, required, named] }
+            server: [web_search, file_search, code_interpreter, computer_use, image_generation, mcp]
+        }
+        features { batch: true, logprobs: true, seed: true, prediction: true, safety_identifier: true }
+    }
+
+    limits {
+        context:  1_050_000 tokens
+        max_input: 922_000 tokens
+        max_output: 128_000 tokens
+        reasoning_counts_toward_output: true
+        request_max_bytes: 32 MB
+        overflow_behavior: reject_400
+    }
+
+    reasoning {
+        control: effort
+        levels: [low, medium, high, xhigh, max]
+        default_level: medium
+        disable: forbidden
+        verbosity: [low, medium, high]
+        summary: { modes: [auto, concise, detailed], default: detailed }
+        encrypted: true
+        usage_field: "usage.output_tokens_details.reasoning_tokens"
+        restrictions: { temperature: any, top_p: any }
+    }
+
+    caching {
+        mode: both
+        implicit: { min_prefix: 1_024 tokens, perturbation: [reasoning_effort, verbosity, tools, text_format] }
+        explicit: {
+            kind: breakpoint
+            marker: "prompt_cache_breakpoint"
+            marker_at: content_part
+            scopes: [instructions, messages]
+            max_breakpoints: 4
+            ttl: ["30m"]
+            ttl_default: "30m"
+            pricing: { write: 1.25x, read: 0.1x }
+            warmup: { method: "prewarm", note: "prompt_cache_options.prewarm 预写不生成输出" }
+        }
+        isolation: organization
+        diagnostics: true
+        usage_fields: { cached: "usage.input_tokens_details.cached_tokens",
+                        written: "usage.input_tokens_details.cache_write_tokens" }
+    }
+
+    echo {
+        unit: reasoning_item
+        rule: mandatory
+        when: last_user_message_had_function_call
+        scope: since_last_user_message
+        signature: encrypted_content
+        prefix_binding: none
+        counts_as_input: true
+        state: server_state
+        state_fields: { resume: "previous_response_id", thread: "conversation" }
+        retention: 30d
+        family_compat: ["gpt-6-*", "gpt-6.1-*", "gpt-6.2-*", "gpt-6.3-*"]
+    }
+
+    usage { input: "usage.input_tokens", output: "usage.output_tokens" }
+
+    protocol_overrides {
+        OpenAIChatCompletions {
+            unsupported: ["tools.functions"]
+            deprecated_warn: ["max_tokens", "user"]
+        }
+    }
+    constraints {
+        "output_reserve" {
+            doc: "官方建议推理+输出至少预留 25k，因为触顶时可能没有任何可见输出"
+            target: request
+            when: reasoning.effort != none
+            assert: max_output >= 25000
+            severity: warning
+        }
+    }
+}
+
+model "openai/gpt-6-2-sol" {
+    doc: "GPT-6.2 Sol。1.05M 窗口，128K 输出；均衡主力推理模型；缓存读价 0.05x。"
+    vendor: "OpenAI"
+    family: "gpt-6.2"
+    base: "openai/gpt-6-3-astra"
+    aliases: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-1-sol"]
+    capabilities {
+        input {
+            text: true
+            image: { formats: [jpeg, png, gif, webp], sources: [base64, url, file_id] }
+            file:  { pdf: true, kinds: [txt, md, json, html, xml, csv, docx, xlsx, pptx], sources: [base64, file_id, file_url] }
+        }
+    }
+    reasoning { levels: [low, medium, high, xhigh, max], default_level: medium, disable: forbidden }
+    caching  { explicit { pricing { read: 0.05x } } }
+}
+
+model "openai/gpt-6-luna" {
+    doc: "GPT-6 Luna。1.05M 窗口，128K 输出；高吞吐轻量级，支持 effort=none 关闭推理。"
+    vendor: "OpenAI"
+    family: "gpt-6"
+    base: "openai/gpt-6-2-sol"
+    reasoning { levels: [none, low, medium, high, xhigh, max], default_level: medium, disable: allowed }
+}

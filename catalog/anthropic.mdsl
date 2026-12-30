@@ -1,0 +1,126 @@
+# anthropic.mdsl — Anthropic Messages 模型契约
+# dateline: 2026-12-30（docs.anthropic.com / claude.com）
+# Claude 5 全系（Haiku 5.5 / Sonnet 5.6 / Opus 5.6 / Fable 5.2）：统一 1M 上下文、128K 最大输出、
+# 自适应思考（adaptive + output_config.effort）与显式 prompt caching（cache_control）。
+
+model "anthropic/claude-fable-5-2" {
+    doc: "Claude Fable 5.2。1M 上下文，128K 输出；旗舰深度推理与长程研究模型。"
+    vendor: "Anthropic"
+    family: "claude-5"
+    protocols: [AnthropicMessages]
+    plan: "agent-loop"
+
+    capabilities {
+        input {
+            text: true
+            image: { formats: [jpeg, png, gif, webp], max_edge: 8000px, max_bytes: 10 MB,
+                     max_count: 600, sources: [base64, url, file_id] }
+            file:  { pdf: true, max_pages: 600, kinds: [text], sources: [base64, url, file_id, text] }
+        }
+        output { text: true }
+        tools {
+            functions: { parallel: true, strict: true, streaming_fields: true }
+            server: [web_search, code_execution, computer_use, tool_search]
+        }
+        features { batch: true, logprobs: false, seed: false }
+    }
+
+    limits {
+        context:  1_000_000 tokens
+        max_output: 128_000 tokens
+        reasoning_counts_toward_output: true
+        request_max_messages: 100_000
+        request_max_bytes: 32 MB
+        overflow_behavior: accept_then_stop
+        overflow_stop_reason: model_context_window_exceeded
+    }
+
+    reasoning {
+        control: adaptive
+        levels: [low, medium, high, xhigh, max]
+        default_level: high
+        disable: forbidden
+        budget: { min: 1_024, max: 128_000 }
+        interleaved: true
+        visible: { summary: true, thought_parts: true }
+        encrypted: true
+        usage_field: "usage.output_tokens_details.thinking_tokens"
+        restrictions: {
+            temperature: must_be_1
+            top_p: ge_0_99
+            top_k: forbidden
+            prefill_assistant: forbidden
+        }
+    }
+
+    caching {
+        mode: explicit
+        explicit: {
+            kind: breakpoint
+            marker: "cache_control"
+            marker_at: block
+            marker_shape: "{ type: \"ephemeral\", ttl: \"5m\" | \"1h\" }"
+            scopes: [tools, system, messages]
+            max_breakpoints: 4
+            lookback_window: 20
+            auto_last: true
+            ttl: ["5m", "1h"]
+            ttl_default: "5m"
+            pricing: { write_5m: 1.25x, write_1h: 2x, read: 0.05x }
+            warmup: { method: "max_tokens=0", mutex: [stream, thinking.enabled, output_config.format, tool_choice_forced] }
+        }
+        min_cacheable: 512 tokens
+        isolation: organization
+        ttl_refresh_on_hit: true
+        diagnostics: true
+        usage_fields: { cached: "usage.cache_read_input_tokens",
+                        written: "usage.cache_creation_input_tokens" }
+        invalidated_by: [
+            { change: tools_definitions, affects: [tools, system, messages] },
+            { change: tool_choice,        affects: [system, messages] },
+            { change: thinking_params,    affects: [messages], conditional: model_dependent },
+            { change: prefix_edit,        affects: [messages] },
+            { change: ttl_expiry,         affects: everything }
+        ]
+    }
+
+    echo {
+        unit: thinking_block
+        rule: mandatory,  when: tool_use_turn,                scope: since_last_user_message
+        rule: recommended, when: any_turn,                    scope: all_history
+        signature: signature
+        prefix_binding: enforced
+        echo_must_be_verbatim: true
+        validation_error: 400
+        counts_as_input: true
+        blocks_prefill: true
+        state: stateless
+    }
+}
+
+model "anthropic/claude-opus-5-6" {
+    doc: "Claude Opus 5.6。1M 窗口，128K 输出；长程 Agent 编码主力；缓存读价 0.05x。"
+    vendor: "Anthropic"
+    family: "claude-5"
+    base: "anthropic/claude-fable-5-2"
+    aliases: ["claude-opus-5-5"]
+    reasoning { default_level: medium, levels: [low, medium, high, xhigh, max] }
+}
+
+model "anthropic/claude-sonnet-5-6" {
+    doc: "Claude Sonnet 5.6。1M 窗口，128K 输出；日常编码与多步工作流均衡主力。"
+    vendor: "Anthropic"
+    family: "claude-5"
+    base: "anthropic/claude-fable-5-2"
+    aliases: ["claude-sonnet-5-5"]
+    reasoning { default_level: medium, levels: [low, medium, high, xhigh, max] }
+    caching  { explicit { pricing { read: 0.1x } } }
+}
+
+model "anthropic/claude-haiku-5-5" {
+    doc: "Claude Haiku 5.5。1M 窗口，128K 输出；高速低延迟路由、提取与轻量级任务。"
+    vendor: "Anthropic"
+    family: "claude-5"
+    base: "anthropic/claude-sonnet-5-6"
+    reasoning { default_level: low, levels: [low, medium, high], disable: allowed }
+}

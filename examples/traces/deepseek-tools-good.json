@@ -1,0 +1,51 @@
+{
+  "model": "deepseek/deepseek-flash",
+  "turns": [
+    {
+      "request": {
+        "system": "你是资深后端工程师。",
+        "messages": [
+          { "role": "user", "content": [{ "type": "text", "text": "给这段 SQL 加索引建议。" }] }
+        ],
+        "max_output": 8192,
+        "reasoning": { "effort": "high" },
+        "tools": [
+          { "name": "explain", "description": "执行计划", "parameters": { "type": "object" } }
+        ],
+        "tokens_est": 3000
+      },
+      "response": {
+        "reasoning_units": 1,
+        "had_function_call": true,
+        "finish_reason": "tool_calls",
+        "usage": { "input_tokens": 3000, "output_tokens": 900, "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 3000 }
+      }
+    },
+    {
+      "request": {
+        "system": "你是资深后端工程师。",
+        "messages": [
+          { "role": "user", "content": [{ "type": "text", "text": "给这段 SQL 加索引建议。" }] },
+          { "role": "assistant", "content": [
+              { "type": "reasoning", "text": "先看执行计划。", "payload": "rc-1" },
+              { "type": "tool_call", "id": "call_1", "name": "explain", "input": { "sql": "select * from orders" } }
+          ] },
+          { "role": "tool", "content": [{ "type": "tool_result", "tool_use_id": "call_1", "content": "Seq Scan on orders" }] }
+        ],
+        "max_output": 8192,
+        "reasoning": { "effort": "high" },
+        "reasoning_units_echoed": 1,
+        "tools": [
+          { "name": "explain", "description": "执行计划", "parameters": { "type": "object" } }
+        ],
+        "tokens_est": 3600
+      },
+      "response": {
+        "reasoning_units": 1,
+        "had_function_call": false,
+        "finish_reason": "stop",
+        "usage": { "input_tokens": 600, "output_tokens": 1200, "prompt_cache_hit_tokens": 3000, "prompt_cache_miss_tokens": 600 }
+      }
+    }
+  ]
+}

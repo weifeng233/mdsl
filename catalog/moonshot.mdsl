@@ -1,0 +1,69 @@
+# moonshot.mdsl — Moonshot Kimi 契约（OpenAI 兼容 + Responses + Anthropic 兼容）
+# dateline: 2026-12-30（platform.moonshot.cn / kimi.ai）
+# 关键事实：Kimi K3.1 Pro 与 K3.2 Flash 均支持 1M 上下文与 preserved thinking，
+# 必须原样回传每轮 assistant 的 reasoning_content；切换 reasoning_effort 会破坏前缀缓存。
+
+model "moonshot/kimi-k3-1-pro" {
+    doc: "Kimi K3.1 Pro。1M 上下文；3T 级 MoE 深度推理与编码旗舰；始终推理 + preserved thinking。"
+    vendor: "Moonshot"
+    family: "kimi-k3"
+    protocols: [OpenAIChatCompletions, OpenAIResponses, AnthropicMessages]
+    aliases: ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3p1-pro"]
+
+    capabilities {
+        input {
+            text: true
+            image: { sources: [base64, url] }
+            video: { in: true, sources: [url] }
+        }
+        output { text: true }
+        tools  { functions: { parallel: true, choice: [auto, none, required] } }
+        features { batch: true, seed: true }
+    }
+
+    limits { context: 1_048_576 tokens, max_output: 131_072 tokens,
+             reasoning_counts_toward_output: true }
+
+    reasoning {
+        control: [toggle, effort]
+        levels: [low, high, max]
+        level_mapping: { minimal: low, low: low, medium: high, high: high, xhigh: max, max: max }
+        default_level: max
+        disable: forbidden
+        visible: { reasoning_content: true }
+        keep: all
+        restrictions: { temperature: frozen_1, top_p: fixed_0_95, n: frozen_1,
+                        presence_penalty: frozen_0, frequency_penalty: frozen_0 }
+    }
+
+    caching {
+        mode: implicit
+        implicit: {
+            min_prefix: 1 tokens
+            guarantee: none
+            ttl_options: { field: "prompt_cache_options", values: ["5m", "1h"], default: "5m",
+                           note: "mode 仅 implicit；TTL 首次写入时锁定，命中后按原 TTL 免费续期" }
+        }
+        isolation: organization
+        usage_fields: { cached: "usage.prompt_tokens_details.cached_tokens",
+                        written: "usage.prompt_tokens_details.cache_write_tokens" }
+    }
+
+    echo {
+        unit: reasoning_content
+        rule: mandatory, when: any_turn, scope: all_history
+        signature: none
+        echo_must_be_verbatim: true
+        counts_as_input: true
+        state: stateless
+    }
+}
+
+model "moonshot/kimi-k3-2-flash" {
+    doc: "Kimi K3.2 Flash。1M 上下文；高吞吐轻量多模态（图像+视频）推理模型。"
+    vendor: "Moonshot"
+    family: "kimi-k3"
+    base: "moonshot/kimi-k3-1-pro"
+    aliases: ["kimi-k3.2-flash", "k3.2-flash", "kimi-k3p2-flash"]
+    reasoning { default_level: high }
+}

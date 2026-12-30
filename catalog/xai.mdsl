@@ -1,0 +1,74 @@
+# xai.mdsl — xAI Grok 契约（OpenAI 兼容 + Responses）
+# dateline: 2026-10-02（docs.x.ai）
+# 关键事实：多轮缓存要求只追加不修改；推理模型必须回传上轮 reasoning_content
+# （文档明言「遗漏它是缓存未命中的首要原因」）；Responses 才有 encrypted_content，
+# Chat Completions 没有；用 x-grok-conv-id / prompt_cache_key 提升命中。
+
+model "xai/grok-4-7" {
+    doc: "Grok 4.7。500K 上下文；reasoning_effort low/medium/high/xhigh，默认 high，不可关。"
+    vendor: "xAI"
+    family: "grok-4"
+    protocols: [OpenAIChatCompletions, OpenAIResponses]
+    aliases: ["grok-4.7-latest"]
+
+    capabilities {
+        input {
+            text: true
+            image: { formats: [jpg, png], max_bytes: 20 MB, max_count: unlimited,
+                     sources: [base64, url], note: "图文顺序不限；张数不限" }
+        }
+        output { text: true }
+        tools  { functions: { parallel: true } }
+        features { batch: false, logprobs: true, seed: false }
+    }
+
+    limits { context: 500_000 tokens, max_output: 32_768 tokens,
+             reasoning_counts_toward_output: true }
+
+    reasoning {
+        control: effort
+        levels: [low, medium, high, xhigh]
+        default_level: high
+        disable: forbidden                        # 不可关闭
+        visible: { reasoning_content: true }
+        encrypted: true                           # 仅 Responses 侧
+        usage_field: "usage.completion_tokens_details.reasoning_tokens"
+        restrictions: { presence_penalty: forbidden, frequency_penalty: forbidden, stop: forbidden }
+    }
+
+    caching {
+        mode: implicit
+        implicit: {
+            min_prefix: 1 tokens
+            guarantee: none
+            key_headers: ["x-grok-conv-id"]       # 或 prompt_cache_key，最大化命中
+            history_rule: append_only
+            note: "从 messages 起始处自动前缀匹配；可能被驱逐或路由到不同机器"
+        }
+        isolation: account
+        usage_fields: { cached: "usage.prompt_tokens_details.cached_tokens" }
+    }
+
+    echo {
+        unit: reasoning_content
+        rule: mandatory, when: any_turn, scope: last_assistant_turn
+        encrypted_unit: { protocol: OpenAIResponses, field: "reasoning.encrypted_content",
+                          requires: "include: [reasoning.encrypted_content]" }
+        signature: none
+        counts_as_input: true
+        state: stateless
+        state_fields: { resume: "previous_response_id" }
+    }
+}
+
+model "xai/grok-4-20-multi-agent" {
+    doc: "Grok 4.20 Multi-Agent。reasoning.effort 控制协作 agent 数而非深度。"
+    vendor: "xAI"
+    family: "grok-4"
+    protocols: [OpenAIChatCompletions]
+    limits { context: 500_000 tokens }
+    reasoning { control: effort, levels: [low, medium, high], default_level: high, disable: forbidden }
+    caching  { mode: implicit }
+    echo     { rule: recommended, when: any_turn, scope: last_assistant_turn }
+    features { logprobs: false, note: "logprobs/top_logprobs 在本模型上静默忽略" }
+}

@@ -1,0 +1,66 @@
+{
+  "model": "anthropic/claude-opus-4-6",
+  "turns": [
+    {
+      "request": {
+        "system": "You are a coding agent. Reply in Chinese.",
+        "messages": [
+          { "role": "user", "content": [{ "type": "text", "text": "重构 auth 模块，先读文件。" }] }
+        ],
+        "max_output": 16000,
+        "reasoning": { "effort": "high" },
+        "tools": [
+          { "name": "read_file", "description": "读取仓库文件", "parameters": { "type": "object", "properties": { "path": { "type": "string" } } } }
+        ],
+        "cache": { "breakpoints": 2, "ttl": "1h" },
+        "tokens_est": 12000
+      },
+      "response": {
+        "reasoning_units": 2,
+        "reasoning_unit_hashes": ["sha256:aaa", "sha256:bbb"],
+        "had_function_call": true,
+        "finish_reason": "tool_use",
+        "usage": {
+          "input_tokens": 12000,
+          "output_tokens": 3000,
+          "cache_creation_input_tokens": 12000,
+          "cache_read_input_tokens": 0
+        }
+      }
+    },
+    {
+      "request": {
+        "system": "You are a coding agent. Reply in Chinese.",
+        "messages": [
+          { "role": "user", "content": [{ "type": "text", "text": "重构 auth 模块，先读文件。" }] },
+          { "role": "assistant", "content": [
+              { "type": "reasoning", "text": "先读文件再动手。", "payload": "sigA" },
+              { "type": "reasoning", "text": "关注 token 校验路径。", "payload": "sigB" },
+              { "type": "tool_call", "id": "t1", "name": "read_file", "input": { "path": "src/auth.ts" } }
+          ] },
+          { "role": "tool", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "export function verify(token){...}" }] }
+        ],
+        "max_output": 16000,
+        "reasoning": { "effort": "high" },
+        "reasoning_units_echoed": 2,
+        "reasoning_unit_hashes": ["sha256:aaa", "sha256:bbb"],
+        "tools": [
+          { "name": "read_file", "description": "读取仓库文件", "parameters": { "type": "object", "properties": { "path": { "type": "string" } } } }
+        ],
+        "cache": { "breakpoints": 2, "ttl": "1h" },
+        "tokens_est": 13000
+      },
+      "response": {
+        "reasoning_units": 1,
+        "had_function_call": false,
+        "finish_reason": "end_turn",
+        "usage": {
+          "input_tokens": 1000,
+          "output_tokens": 2000,
+          "cache_read_input_tokens": 12000,
+          "cache_creation_input_tokens": 1000
+        }
+      }
+    }
+  ]
+}

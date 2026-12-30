@@ -1,0 +1,78 @@
+# deepseek.mdsl — DeepSeek 契约（OpenAI 兼容 + Anthropic 兼容端点）
+# dateline: 2026-10-02（api-docs.deepseek.com）
+# 关键事实（写契约时最容易错的两条）：
+#   1. reasoning_content：带 tools 的会话必须回传全部历史轮，否则 400；
+#      不带 tools 时回传会被忽略且不拼上下文。
+#   2. 上下文缓存纯自动（Context Caching on Disk），无显式标记；
+#      usage 用 prompt_cache_hit_tokens / prompt_cache_miss_tokens（非 OpenAI 字段名）。
+
+model "deepseek/deepseek-flash" {
+    doc: "deepseek-flash（DeepSeek-V4.1-Flash）。1M 上下文，384K 最大输出；默认开启思考。"
+    vendor: "DeepSeek"
+    family: "v4"
+    protocols: [OpenAIChatCompletions, AnthropicMessages]
+    aliases: ["deepseek-v4-flash", "deepseek-v4.1-flash", "deepseek-chat"]
+
+    capabilities {
+        input { text: true, image: { formats: [jpeg, png, gif, webp], sources: [url, base64],
+                                     max_url_chars: 8192 } }
+        output { text: true }
+        tools  { functions: { parallel: true, strict: false } }
+        features { batch: false, logprobs: false, seed: false }
+    }
+
+    limits {
+        context:  1_000_000 tokens
+        max_output: 384_000 tokens
+        reasoning_counts_toward_output: true
+        overflow_behavior: reject_400
+    }
+
+    reasoning {
+        control: [toggle, effort]
+        levels: [low, high, max]                 # 原生三档
+        level_mapping: { none: none, minimal: low, low: low, medium: high, high: high, xhigh: high, max: max }
+        default_level: high                      # 默认开启且默认 high
+        disable: allowed                         # thinking.type=disabled / effort=none
+        budget: null                             # 无 token 预算旋钮
+        visible: { reasoning_content: true, thought_parts: false }
+        encrypted: false
+        usage_field: "usage.completion_tokens_details.reasoning_tokens"
+        restrictions: {
+            temperature: ignored                 # 思考模式传入不报错但无效
+            presence_penalty: ignored
+            frequency_penalty: ignored
+            top_p: range_0_95_to_1               # <0.95 按 0.95；非思考模式固定 1.0
+        }
+    }
+
+    caching {
+        mode: implicit
+        implicit: {
+            min_prefix: 1 tokens                 # 无公开最小长度；按「cache prefix unit」全前缀匹配
+            guarantee: none
+            note: "持久化时机：请求边界、多请求公共前缀、长输入/输出按固定间隔切分；闲置数小时至数天清除"
+        }
+        isolation: account
+        usage_fields: { cached: "usage.prompt_cache_hit_tokens",
+                        missed: "usage.prompt_cache_miss_tokens" }
+    }
+
+    echo {
+        unit: reasoning_content
+        rule: mandatory,  when: any_tools,       scope: all_history   # 所有历史轮（含无工具轮）
+        rule: ignored,    when: no_tools,        scope: none          # 服务端收下但不拼上下文、不计费
+        signature: none
+        counts_as_input: true
+        state: stateless
+    }
+}
+
+model "deepseek/deepseek-v4-pro" {
+    doc: "deepseek-v4-pro（DeepSeek-V4-Pro-0813）。1M/384K；峰谷计价（UTC 01-04、06-10 为峰时）。"
+    vendor: "DeepSeek"
+    family: "v4"
+    base: "deepseek/deepseek-flash"
+    aliases: ["deepseek-v4"]
+    caching { implicit { note: "峰时计价：命中 $0.044/1M，未命中 $1.32/1M" } }
+}

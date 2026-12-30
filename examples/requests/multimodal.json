@@ -1,0 +1,15 @@
+{
+  "_comment": "规范请求样例：多模态 + 采样参数 + JSON schema 输出。",
+  "model": "google/gemini-2-5-flash",
+  "system": "Answer in one word.",
+  "messages": [
+    { "role": "user", "content": [
+        { "type": "text", "text": "What is in this image?" },
+        { "type": "image", "source": { "data": "iVBORw0KGgo=", "media_type": "image/png" } }
+    ] }
+  ],
+  "max_output": 512,
+  "reasoning": { "effort": "medium" },
+  "sampling": { "temperature": 0.3, "top_p": 0.9, "seed": 42, "n": 1, "penalties": { "frequency": 0.1, "presence": 0.2 } },
+  "output_format": { "type": "json_schema", "schema": { "type": "object", "properties": { "label": { "type": "string" } } } }
+}

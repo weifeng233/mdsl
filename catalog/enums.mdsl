@@ -1,0 +1,14 @@
+# enums.mdsl — MDSL 内置枚举域（spec/07.5）
+# 未登记值允许出现（向前兼容），check 时提示 W2010。
+
+enum Effort          { none, minimal, low, medium, high, xhigh, max }
+enum Modality        { text, image, audio, video, file, pdf, embedding }
+enum StopReason      { natural, length, filtered, tools, refusal, context_window_exceeded, other }
+enum CacheMode       { implicit, explicit, both, auto, none }
+enum EchoRule        { mandatory, recommended, optional, ignored, forbidden, none }
+enum EchoScope       { since_last_user_message, last_assistant_turn, all_history, current_turn_only, none }
+enum ReasoningControl{ effort, budget, level, toggle, adaptive, none }
+enum Fidelity        { exact, approximate, lossy, none }
+enum SessionState    { stateless, server_state, hybrid }
+enum DisableSemantics{ allowed, forbidden, ignored, n_a }
+enum ServiceTier     { auto, default, flex, priority, standard_only }

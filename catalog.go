@@ -1,0 +1,1099 @@
+package mdsl
+
+import (
+	"embed"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+)
+
+//go:embed catalog/*.mdsl
+var embeddedCatalogFS embed.FS
+
+// MDSLVersion is the IR / schema version produced by this package.
+const MDSLVersion = "0.1"
+
+// Canonical protocol identifiers.
+const (
+	ProtoOpenAIChat      = "OpenAIChatCompletions"
+	ProtoOpenAIResponses = "OpenAIResponses"
+	ProtoAnthropic       = "AnthropicMessages"
+	ProtoGemini          = "GeminiGenerateContent"
+)
+
+// Warning is a protocol conversion or MDSL override diagnostic.
+type Warning struct {
+	Code     string `json:"code"`
+	Severity string `json:"severity"` // info | warning | error
+	Feature  string `json:"feature,omitempty"`
+	Message  string `json:"message"`
+}
+
+// ConvertEntry describes one field rule inside a `convert from <Proto>` block.
+type ConvertEntry struct {
+	Kind  string           `json:"kind"`
+	Src   string           `json:"src"`
+	Dst   string           `json:"dst,omitempty"`
+	Attrs map[string]*Node `json:"attrs,omitempty"`
+}
+
+// ConvertBlock describes how to map requests from From protocol into the enclosing protocol.
+type ConvertBlock struct {
+	From    string         `json:"from"`
+	Note    string         `json:"note,omitempty"`
+	Entries []ConvertEntry `json:"entries"`
+}
+
+// Protocol is a compiled wire protocol contract.
+type Protocol struct {
+	Name    string           `json:"name"`
+	Doc     string           `json:"doc,omitempty"`
+	Source  SourceLoc        `json:"source,omitempty"`
+	Map     map[string]*Node `json:"map"`
+	Convert []ConvertBlock   `json:"convert,omitempty"`
+}
+
+// BindsFeature reports whether the protocol defines a request_fields binding for feature.
+func (p *Protocol) BindsFeature(feature string) bool {
+	if p == nil || p.Map == nil {
+		return false
+	}
+	rfNode := p.Map["request_fields"]
+	if rfNode == nil {
+		return false
+	}
+	for _, def := range rfNode.Map() {
+		if def.Get("binds").AsString() == feature {
+			return true
+		}
+	}
+	return false
+}
+
+// BoundFeatures returns the set of canonical feature names bound by this protocol.
+func (p *Protocol) BoundFeatures() map[string]bool {
+	out := map[string]bool{}
+	if p == nil || p.Map == nil {
+		return out
+	}
+	rfNode := p.Map["request_fields"]
+	if rfNode == nil {
+		return out
+	}
+	for _, def := range rfNode.Map() {
+		if bind := def.Get("binds").AsString(); bind != "" {
+			out[bind] = true
+		}
+	}
+	return out
+}
+
+// Model is a resolved model contract (after `base:` inheritance).
+type Model struct {
+	ID         string    `json:"id"`
+	Base       string    `json:"base,omitempty"`
+	Doc        string    `json:"doc,omitempty"`
+	Source     SourceLoc `json:"source,omitempty"`
+	Protocols  []string  `json:"protocols,omitempty"`
+	Map        *Node     `json:"map"`
+	Custom     bool      `json:"custom,omitempty"`
+	ScopedOnly bool      `json:"scoped_only,omitempty"` // subscription-scoped (<subID>/<model>), does not claim bare global aliases
+}
+
+// IRDocument is the JSON-serializable snapshot of a Catalog.
+type IRDocument struct {
+	MDSLVersion string               `json:"mdsl_version"`
+	Enums       map[string][]string  `json:"enums,omitempty"`
+	Protocols   map[string]*Protocol `json:"protocols"`
+	Models      map[string]*Model    `json:"models"`
+}
+
+// Catalog holds resolved protocols, enums, and models with fast lookup indexes.
+type Catalog struct {
+	Version   string
+	Enums     map[string][]string
+	Protocols map[string]*Protocol
+	Models    map[string]*Model
+
+	exact      map[string]string
+	normalized map[string]string
+	aliases    map[string]string
+	sortedIDs  []string
+}
+
+// LoadEmbedded compiles and returns the built-in MDSL catalog directly from
+// the embedded `catalog/*.mdsl` files.
+func LoadEmbedded() (*Catalog, error) {
+	return LoadFS(embeddedCatalogFS, "catalog")
+}
+
+// LoadFS parses and compiles all `*.mdsl` files inside dir of fsys into a Catalog.
+func LoadFS(fsys fs.FS, dir string) (*Catalog, error) {
+	entries, err := fs.ReadDir(fsys, dir)
+	if err != nil {
+		return nil, fmt.Errorf("read mdsl fs %s: %w", dir, err)
+	}
+	var files []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".mdsl") {
+			files = append(files, e.Name())
+		}
+	}
+	sort.Strings(files)
+
+	var docs []*Document
+	for _, name := range files {
+		p := name
+		if dir != "" && dir != "." {
+			p = dir + "/" + name
+		}
+		raw, err := fs.ReadFile(fsys, p)
+		if err != nil {
+			return nil, fmt.Errorf("read mdsl %s: %w", p, err)
+		}
+		doc, err := ParseSource(p, string(raw))
+		if err != nil {
+			return nil, err
+		}
+		docs = append(docs, doc)
+	}
+	return CompileDocuments(docs...)
+}
+
+// CompileDocuments merges parsed MDSL documents into a resolved Catalog.
+func CompileDocuments(docs ...*Document) (*Catalog, error) {
+	cat := &Catalog{
+		Version:   MDSLVersion,
+		Enums:     map[string][]string{},
+		Protocols: map[string]*Protocol{},
+		Models:    map[string]*Model{},
+	}
+	rawModels := map[string]*Model{}
+	var order []string
+	for _, doc := range docs {
+		if doc == nil {
+			continue
+		}
+		for k, v := range doc.Enums {
+			cat.Enums[k] = slices.Clone(v)
+		}
+		for _, pid := range doc.ProtocolOrder {
+			p := doc.Protocols[pid]
+			cat.Protocols[pid] = p
+		}
+		for _, mid := range doc.ModelOrder {
+			m := doc.Models[mid]
+			cp := *m
+			cp.Custom = false
+			if _, exists := rawModels[mid]; !exists {
+				order = append(order, mid)
+			}
+			rawModels[mid] = &cp
+		}
+	}
+
+	// Resolve `base:` inheritance with cycle detection (multi-hop supported).
+	resolved := map[string]*Model{}
+	visiting := map[string]bool{}
+	var resolve func(id string) (*Model, error)
+	resolve = func(id string) (*Model, error) {
+		if m, ok := resolved[id]; ok {
+			return m, nil
+		}
+		raw, ok := rawModels[id]
+		if !ok {
+			return nil, fmt.Errorf("mdsl: unknown base model %q", id)
+		}
+		if visiting[id] {
+			return nil, fmt.Errorf("mdsl: inheritance cycle involving %q", id)
+		}
+		visiting[id] = true
+		defer delete(visiting, id)
+
+		out := *raw
+		baseID := strings.TrimSpace(raw.Base)
+		if baseID == "" && raw.Map != nil {
+			baseID = strings.TrimSpace(raw.Map.Get("base").AsString())
+		}
+		if baseID != "" {
+			parent, err := resolve(baseID)
+			if err != nil {
+				return nil, fmt.Errorf("model %q: %w", id, err)
+			}
+			// Never inherit parent's aliases.
+			parentMap := stripMapKey(parent.Map, "aliases")
+			out.Base = baseID
+			out.Map = DeepMergeNode(parentMap, raw.Map)
+			if out.Doc == "" {
+				out.Doc = parent.Doc
+			}
+			if len(out.Protocols) == 0 {
+				out.Protocols = slices.Clone(parent.Protocols)
+			}
+		}
+		resolved[id] = &out
+		return &out, nil
+	}
+
+	for _, id := range order {
+		m, err := resolve(id)
+		if err != nil {
+			return nil, err
+		}
+		cat.Models[id] = m
+	}
+	cat.rebuildIndexes()
+	return cat, nil
+}
+
+// LoadWithOverrides loads the embedded catalog and overlays `.ir.json`/`.mdsl` files from modelsDir.
+func LoadWithOverrides(modelsDir string) (*Catalog, error) {
+	return LoadWithDirs(modelsDir, "")
+}
+
+// LoadWithDirs loads the embedded catalog and overlays modelsDir (global) then subsDir (scoped).
+func LoadWithDirs(modelsDir, subsDir string) (*Catalog, error) {
+	cat, err := LoadEmbedded()
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(modelsDir) != "" {
+		if err := cat.applyOverridesDir(modelsDir, false); err != nil {
+			return nil, err
+		}
+		cat.rebuildIndexes()
+	}
+	if strings.TrimSpace(subsDir) != "" {
+		if err := cat.applyOverridesDir(subsDir, true); err != nil {
+			return nil, err
+		}
+		cat.rebuildIndexes()
+	}
+	return cat, nil
+}
+
+// LoadIRJSON decodes an MDSL IR JSON document into a Catalog.
+func LoadIRJSON(data []byte) (*Catalog, error) {
+	var doc IRDocument
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("mdsl: decode ir: %w", err)
+	}
+	if doc.MDSLVersion == "" {
+		return nil, fmt.Errorf("mdsl: missing mdsl_version")
+	}
+	cat := &Catalog{
+		Version:   doc.MDSLVersion,
+		Enums:     doc.Enums,
+		Protocols: doc.Protocols,
+		Models:    doc.Models,
+	}
+	if cat.Enums == nil {
+		cat.Enums = map[string][]string{}
+	}
+	if cat.Protocols == nil {
+		cat.Protocols = map[string]*Protocol{}
+	}
+	if cat.Models == nil {
+		cat.Models = map[string]*Model{}
+	}
+	for id, m := range cat.Models {
+		if m.ID == "" {
+			m.ID = id
+		}
+	}
+	for name, p := range cat.Protocols {
+		if p.Name == "" {
+			p.Name = name
+		}
+	}
+	cat.rebuildIndexes()
+	return cat, nil
+}
+
+// ToIRDocument exports the catalog into a JSON-serializable IRDocument.
+func (c *Catalog) ToIRDocument() IRDocument {
+	if c == nil {
+		return IRDocument{MDSLVersion: MDSLVersion}
+	}
+	return IRDocument{
+		MDSLVersion: c.Version,
+		Enums:       c.Enums,
+		Protocols:   c.Protocols,
+		Models:      c.Models,
+	}
+}
+
+// CloneWithOverlay returns a shallow-cloned Catalog with additional parsed Documents overlaid,
+// resolving `base:` inheritance against the catalog and earlier documents without mutating c.
+func (c *Catalog) CloneWithOverlay(docs ...*Document) *Catalog {
+	if c == nil && len(docs) == 0 {
+		return nil
+	}
+	out := &Catalog{
+		Version:   MDSLVersion,
+		Enums:     map[string][]string{},
+		Protocols: map[string]*Protocol{},
+		Models:    map[string]*Model{},
+	}
+	if c != nil {
+		out.Version = c.Version
+		for k, v := range c.Enums {
+			out.Enums[k] = slices.Clone(v)
+		}
+		for k, v := range c.Protocols {
+			out.Protocols[k] = v
+		}
+		for k, v := range c.Models {
+			cp := *v
+			out.Models[k] = &cp
+		}
+		out.rebuildIndexes()
+	}
+	for _, doc := range docs {
+		if doc == nil {
+			continue
+		}
+		for _, pid := range doc.ProtocolOrder {
+			out.Protocols[pid] = doc.Protocols[pid]
+		}
+		for _, id := range doc.ModelOrder {
+			out.mergeOverrideModel(id, doc.Models[id], false)
+			out.rebuildIndexes()
+		}
+	}
+	out.rebuildIndexes()
+	return out
+}
+
+func (c *Catalog) applyOverridesDir(dir string, scopedModels bool) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read mdsl dir %s: %w", dir, err)
+	}
+	var irFiles, mdslFiles []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(e.Name(), ".ir.json") {
+			irFiles = append(irFiles, filepath.Join(dir, e.Name()))
+		} else if strings.HasSuffix(e.Name(), ".mdsl") {
+			mdslFiles = append(mdslFiles, filepath.Join(dir, e.Name()))
+		}
+	}
+	sort.Strings(irFiles)
+	sort.Strings(mdslFiles)
+
+	for _, f := range irFiles {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			return fmt.Errorf("read override %s: %w", f, err)
+		}
+		var doc IRDocument
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return fmt.Errorf("parse override %s: %w", f, err)
+		}
+		for name, p := range doc.Protocols {
+			if p.Name == "" {
+				p.Name = name
+			}
+			c.Protocols[name] = p
+		}
+		for id, m := range doc.Models {
+			c.mergeOverrideModel(id, m, scopedModels)
+		}
+	}
+	for _, f := range mdslFiles {
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			return fmt.Errorf("read mdsl %s: %w", f, err)
+		}
+		doc, err := ParseSource(f, string(raw))
+		if err != nil {
+			return fmt.Errorf("parse mdsl %s: %w", f, err)
+		}
+		for _, pid := range doc.ProtocolOrder {
+			c.Protocols[pid] = doc.Protocols[pid]
+		}
+		for _, id := range doc.ModelOrder {
+			c.mergeOverrideModel(id, doc.Models[id], scopedModels)
+		}
+	}
+	return nil
+}
+
+func (c *Catalog) mergeOverrideModel(id string, m *Model, scopedOnly bool) {
+	if m == nil {
+		return
+	}
+	cp := *m
+	if cp.ID == "" {
+		cp.ID = id
+	}
+	baseID := strings.TrimSpace(cp.Base)
+	if baseID == "" && cp.Map != nil {
+		baseID = strings.TrimSpace(cp.Map.Get("base").AsString())
+	}
+	if baseID != "" {
+		if baseModel := c.FindModel(baseID); baseModel != nil {
+			parentMap := stripMapKey(baseModel.Map, "aliases")
+			merged := &Model{
+				ID:         cp.ID,
+				Base:       baseID,
+				Doc:        cp.Doc,
+				Source:     cp.Source,
+				Protocols:  cp.Protocols,
+				Map:        DeepMergeNode(parentMap, cp.Map),
+				Custom:     true,
+				ScopedOnly: scopedOnly,
+			}
+			if merged.Doc == "" {
+				merged.Doc = baseModel.Doc
+			}
+			if len(merged.Protocols) == 0 {
+				merged.Protocols = slices.Clone(baseModel.Protocols)
+			}
+			c.Models[id] = merged
+			return
+		}
+	}
+	if existing, ok := c.Models[id]; ok {
+		existing.Map = DeepMergeNode(existing.Map, cp.Map)
+		existing.Custom = true
+		if scopedOnly {
+			existing.ScopedOnly = true
+		}
+		if len(cp.Protocols) > 0 {
+			existing.Protocols = slices.Clone(cp.Protocols)
+		}
+		if cp.Doc != "" {
+			existing.Doc = cp.Doc
+		}
+	} else {
+		cp.Custom = true
+		cp.ScopedOnly = scopedOnly
+		c.Models[id] = &cp
+	}
+}
+
+func (c *Catalog) rebuildIndexes() {
+	c.exact = make(map[string]string, len(c.Models))
+	c.normalized = make(map[string]string, len(c.Models))
+	c.aliases = make(map[string]string, len(c.Models)*4)
+	c.sortedIDs = make([]string, 0, len(c.Models))
+	for id := range c.Models {
+		c.sortedIDs = append(c.sortedIDs, id)
+	}
+	sort.Strings(c.sortedIDs)
+
+	addAlias := func(alias, id string) {
+		low := strings.ToLower(strings.TrimSpace(alias))
+		if low != "" {
+			if _, exists := c.aliases[low]; !exists {
+				c.aliases[low] = id
+			}
+		}
+		norm := normalizeModelKey(alias)
+		if norm != "" {
+			if _, exists := c.aliases[norm]; !exists {
+				c.aliases[norm] = id
+			}
+		}
+	}
+
+	for _, id := range c.sortedIDs {
+		m := c.Models[id]
+		if m.ID == "" {
+			m.ID = id
+		}
+		low := strings.ToLower(id)
+		norm := normalizeModelKey(id)
+		c.exact[low] = id
+		c.normalized[norm] = id
+		c.aliases[low] = id
+		c.aliases[norm] = id
+		if m.ScopedOnly {
+			continue
+		}
+		vendor, bare, hasSlash := strings.Cut(id, "/")
+		if hasSlash && bare != "" {
+			addAlias(bare, id)
+		}
+		if m.Map != nil {
+			for _, a := range m.Map.Get("aliases").AsStringList() {
+				if a == "" {
+					continue
+				}
+				if hasSlash && !strings.Contains(a, "/") {
+					addAlias(vendor+"/"+a, id)
+				}
+				addAlias(a, id)
+			}
+		}
+	}
+}
+
+// ModelIDs returns all model IDs in sorted order.
+func (c *Catalog) ModelIDs() []string {
+	if c == nil {
+		return nil
+	}
+	return slices.Clone(c.sortedIDs)
+}
+
+// ListModelIDs is an alias of ModelIDs for compatibility.
+func (c *Catalog) ListModelIDs() []string { return c.ModelIDs() }
+
+// ProtocolIDs returns all protocol names in sorted order.
+func (c *Catalog) ProtocolIDs() []string {
+	if c == nil {
+		return nil
+	}
+	out := make([]string, 0, len(c.Protocols))
+	for k := range c.Protocols {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ProtocolBindings returns the set of canonical features bound by protocolName.
+func (c *Catalog) ProtocolBindings(protocolName string) map[string]bool {
+	if c == nil {
+		return map[string]bool{}
+	}
+	return c.Protocols[protocolName].BoundFeatures()
+}
+
+// FindModel resolves a single model identifier (full ID, short name, alias,
+// dot/hyphen variant, dated snapshot, or multi-segment path like Fireworks
+// `accounts/fireworks/models/kimi-k3p2-flash`).
+func (c *Catalog) FindModel(id string) *Model {
+	if c == nil || strings.TrimSpace(id) == "" {
+		return nil
+	}
+	if m := c.lookupKey(id); m != nil {
+		return m
+	}
+	if prov, rest, ok := strings.Cut(id, "/"); ok && prov != "" && rest != "" {
+		if m, found := c.Lookup(prov, rest); found {
+			return m
+		}
+	}
+	if idx := strings.LastIndex(id, "/"); idx >= 0 && idx+1 < len(id) {
+		if m := c.lookupKey(id[idx+1:]); m != nil {
+			return m
+		}
+	}
+	return nil
+}
+
+// Lookup resolves a (provider, modelID) pair against the catalog using exact,
+// alias, vendor mapping, punctuation normalization, snapshot suffix stripping,
+// longest same-vendor prefix, and multi-segment path fallback.
+func (c *Catalog) Lookup(provider, modelID string) (*Model, bool) {
+	if c == nil || strings.TrimSpace(modelID) == "" {
+		return nil, false
+	}
+	vendor := mapProviderToVendor(provider)
+	candidates := make([]string, 0, 3)
+	if provider != "" {
+		candidates = append(candidates, provider+"/"+modelID)
+	}
+	if vendor != "" && vendor != provider {
+		candidates = append(candidates, vendor+"/"+modelID)
+	}
+	candidates = append(candidates, modelID)
+
+	for _, cand := range candidates {
+		if m := c.lookupKey(cand); m != nil {
+			return m, true
+		}
+	}
+
+	stripped := stripModelSuffix(modelID)
+	if stripped != modelID && stripped != "" {
+		for _, v := range []string{provider, vendor} {
+			if v == "" {
+				continue
+			}
+			if m := c.lookupKey(v + "/" + stripped); m != nil {
+				return m, true
+			}
+		}
+	}
+
+	// Longest prefix match within the same vendor (e.g. dated snapshots).
+	if vendor != "" {
+		target := normalizeModelKey(vendor + "/" + modelID)
+		bestID := ""
+		bestLen := 0
+		for _, id := range c.sortedIDs {
+			nk := normalizeModelKey(id)
+			if !strings.HasPrefix(nk, vendor+"/") {
+				continue
+			}
+			if strings.HasPrefix(target, nk+"-") && len(nk) > bestLen {
+				bestID = id
+				bestLen = len(nk)
+			}
+		}
+		if bestID != "" {
+			return c.Models[bestID], true
+		}
+	}
+
+	// Nested upstream path (e.g. accounts/fireworks/models/minimax-m4 or openrouter/anthropic/claude-opus-5-6).
+	if upProv, upID, hasSlash := strings.Cut(modelID, "/"); hasSlash && upProv != "" && upID != "" {
+		if m, ok := c.Lookup(upProv, upID); ok {
+			return m, true
+		}
+	}
+	if idx := strings.LastIndex(modelID, "/"); idx >= 0 && idx+1 < len(modelID) {
+		if m := c.lookupKey(modelID[idx+1:]); m != nil {
+			return m, true
+		}
+	}
+
+	wantSuffix := "/" + normalizeModelKey(modelID)
+	wantStrippedSuffix := "/" + normalizeModelKey(stripped)
+	for _, id := range c.sortedIDs {
+		if c.Models[id].ScopedOnly {
+			continue
+		}
+		nk := normalizeModelKey(id)
+		if strings.HasSuffix(nk, wantSuffix) || (stripped != modelID && strings.HasSuffix(nk, wantStrippedSuffix)) {
+			return c.Models[id], true
+		}
+	}
+	return nil, false
+}
+
+func (c *Catalog) lookupKey(id string) *Model {
+	if m, ok := c.Models[id]; ok {
+		return m
+	}
+	low := strings.ToLower(strings.TrimSpace(id))
+	if cid, ok := c.exact[low]; ok {
+		return c.Models[cid]
+	}
+	if cid, ok := c.aliases[low]; ok {
+		return c.Models[cid]
+	}
+	nk := normalizeModelKey(id)
+	if cid, ok := c.normalized[nk]; ok {
+		return c.Models[cid]
+	}
+	if cid, ok := c.aliases[nk]; ok {
+		return c.Models[cid]
+	}
+	if stripped := stripModelSuffix(id); stripped != id && stripped != "" {
+		sl := strings.ToLower(stripped)
+		if cid, ok := c.aliases[sl]; ok {
+			return c.Models[cid]
+		}
+		snk := normalizeModelKey(stripped)
+		if cid, ok := c.aliases[snk]; ok {
+			return c.Models[cid]
+		}
+	}
+	return nil
+}
+
+func mapProviderToVendor(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "moonshotai", "moonshotai-cn", "kimi-coding":
+		return "moonshot"
+	case "zai", "zai-coding-cn":
+		return "zhipu"
+	case "qwen-token-plan", "qwen-token-plan-cn", "qwen-token-plan-individual", "qwen-token-plan-individual-cn":
+		return "alibaba"
+	case "minimax-cn":
+		return "minimax"
+	case "google-vertex", "google-ai-ultra":
+		return "google"
+	case "openai-codex":
+		return "openai"
+	default:
+		return strings.ToLower(strings.TrimSpace(provider))
+	}
+}
+
+func normalizeModelKey(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.ReplaceAll(s, ".", "-")
+	s = strings.ReplaceAll(s, "_", "-")
+	return s
+}
+
+func stripModelSuffix(id string) string {
+	parts := strings.Split(strings.TrimSpace(id), "-")
+	for len(parts) > 1 {
+		last := strings.ToLower(parts[len(parts)-1])
+		if last == "latest" || last == "preview" || isDigits(last, 4) || isDigits(last, 8) {
+			parts = parts[:len(parts)-1]
+			continue
+		}
+		break
+	}
+	return strings.Join(parts, "-")
+}
+
+func isDigits(s string, n int) bool {
+	if len(s) != n {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// --- Model policy queries ---
+
+func (m *Model) ReasoningControls() []string {
+	if m == nil || m.Map == nil {
+		return nil
+	}
+	return m.Map.Get("reasoning.control").AsStringList()
+}
+
+func (m *Model) HasReasoningControl(ctrl string) bool {
+	return slices.Contains(m.ReasoningControls(), ctrl)
+}
+
+func (m *Model) HasReasoningBudget() bool {
+	if m == nil || m.Map == nil {
+		return false
+	}
+	if !m.HasReasoningControl("budget") {
+		return false
+	}
+	b := m.Map.Get("reasoning.budget")
+	return b != nil && b.AsString() != "null"
+}
+
+func (m *Model) ReasoningLevels() []string {
+	if m == nil || m.Map == nil {
+		return nil
+	}
+	return m.Map.Get("reasoning.levels").AsStringList()
+}
+
+// NormalizeEffort normalizes a requested effort level according to reasoning.level_mapping and reasoning.levels.
+func (m *Model) NormalizeEffort(effort string) string {
+	e := strings.ToLower(strings.TrimSpace(effort))
+	if e == "" {
+		return ""
+	}
+	if e == "off" || e == "none" {
+		return "none"
+	}
+	if m == nil || m.Map == nil {
+		return e
+	}
+	if mapped := strings.ToLower(strings.TrimSpace(m.Map.Get("reasoning.level_mapping." + e).AsString())); mapped != "" && mapped != "null" {
+		return mapped
+	}
+	levels := m.ReasoningLevels()
+	if len(levels) == 0 || slices.Contains(levels, e) {
+		return e
+	}
+	return clampLevel(e, levels)
+}
+
+func (m *Model) ReasoningDisableForbidden() bool {
+	if m == nil || m.Map == nil {
+		return false
+	}
+	return m.Map.Get("reasoning.disable").AsString() == "forbidden"
+}
+
+func (m *Model) SupportsExplicitCache() bool {
+	if m == nil || m.Map == nil {
+		return false
+	}
+	mode := m.Map.Get("caching.mode").AsString()
+	return mode == "explicit" || mode == "both" || mode == "auto"
+}
+
+func (m *Model) MaxCacheBreakpoints() int {
+	if m == nil || m.Map == nil {
+		return 4
+	}
+	if v, ok := m.Map.Get("caching.explicit.max_breakpoints").AsInt(); ok && v > 0 {
+		return v
+	}
+	return 4
+}
+
+func (m *Model) UnsupportedFeatures(proto string) []string {
+	if m == nil || m.Map == nil {
+		return nil
+	}
+	return m.Map.Get("protocol_overrides", proto, "unsupported").AsStringList()
+}
+
+func (m *Model) ProtocolFieldRenames(proto string) map[string]string {
+	if m == nil || m.Map == nil {
+		return nil
+	}
+	node := m.Map.Get("protocol_overrides", proto, "field_renames")
+	if node == nil {
+		return nil
+	}
+	mm := node.Map()
+	if len(mm) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(mm))
+	for k, v := range mm {
+		if s := v.AsString(); s != "" {
+			out[k] = s
+		}
+	}
+	return out
+}
+
+func (m *Model) ProtocolDefaults(proto string) map[string]any {
+	if m == nil || m.Map == nil {
+		return nil
+	}
+	node := m.Map.Get("protocol_overrides", proto, "defaults")
+	if node == nil {
+		return nil
+	}
+	v, _ := node.PlainValue().(map[string]any)
+	return v
+}
+
+func (m *Model) ReasoningDisablePatch(proto string) map[string]any {
+	if m == nil || m.Map == nil {
+		return nil
+	}
+	node := m.Map.Get("protocol_overrides", proto, "reasoning_disable")
+	if node == nil {
+		return nil
+	}
+	v, _ := node.PlainValue().(map[string]any)
+	return v
+}
+
+func (m *Model) ReasoningEffortOverride(proto string) (map[string]any, string) {
+	if m == nil || m.Map == nil {
+		return nil, ""
+	}
+	node := m.Map.Get("protocol_overrides", proto, "reasoning_effort")
+	if node == nil {
+		return nil, ""
+	}
+	raw, ok := node.PlainValue().(map[string]any)
+	if !ok || len(raw) == 0 {
+		return nil, ""
+	}
+	var effortPath string
+	patch := make(map[string]any, len(raw))
+	for k, v := range raw {
+		if k == "effort_path" {
+			if s, ok := v.(string); ok {
+				effortPath = strings.TrimSpace(s)
+			}
+			continue
+		}
+		patch[k] = v
+	}
+	return patch, effortPath
+}
+
+var effortBudgetDefault = map[string]int{
+	"none":    0,
+	"minimal": 1024,
+	"low":     2048,
+	"medium":  5120,
+	"high":    10240,
+	"xhigh":   20480,
+	"max":     32768,
+}
+
+var effortBudgetShare = map[string]float64{
+	"none":    0,
+	"minimal": 0.1,
+	"low":     0.2,
+	"medium":  0.5,
+	"high":    0.8,
+	"xhigh":   0.8,
+	"max":     0.95,
+}
+
+// EffortToBudget converts an effort tier into a thinking token budget.
+func (m *Model) EffortToBudget(effort string, maxOutput int) (int, string) {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if m != nil && m.HasReasoningControl("budget") && m.Map.Get("reasoning.budget") != nil {
+		if maxOutput <= 0 {
+			maxOutput = 8192
+		}
+		share, ok := effortBudgetShare[effort]
+		if !ok {
+			share = 0.5
+		}
+		budget := int(math.Round(float64(maxOutput) * share))
+		minB, okMin := m.Map.Get("reasoning.budget.min").AsInt()
+		if !okMin || minB <= 0 {
+			minB = 1024
+		}
+		maxB, okMax := m.Map.Get("reasoning.budget.max").AsInt()
+		if !okMax || maxB <= 0 {
+			maxB = 64000
+		}
+		if budget < minB {
+			budget = minB
+		}
+		if budget > maxB {
+			budget = maxB
+		}
+		return budget, fmt.Sprintf("effort %s → budget %d (%d%% of max_output %d, clamped %d–%d)",
+			effort, budget, int(share*100), maxOutput, minB, maxB)
+	}
+	if b, ok := effortBudgetDefault[effort]; ok {
+		return b, fmt.Sprintf("effort %s → budget %d (approximate)", effort, b)
+	}
+	return 5120, fmt.Sprintf("effort %q unknown → fallback budget 5120", effort)
+}
+
+// BudgetToEffort approximates a thinking token budget as an effort tier.
+func BudgetToEffort(budget int) string {
+	switch {
+	case budget <= 0:
+		return "none"
+	case budget <= 2048:
+		return "low"
+	case budget <= 8192:
+		return "medium"
+	case budget <= 16384:
+		return "high"
+	case budget <= 24576:
+		return "xhigh"
+	default:
+		return "max"
+	}
+}
+
+// ConversionWarnings emits C101/C102/C103/C104/C201 diagnostics for a protocol conversion.
+func (c *Catalog) ConversionWarnings(fromProto, toProto string, model *Model, presentFeatures []string) []Warning {
+	if c == nil {
+		return nil
+	}
+	var out []Warning
+	target := c.Protocols[toProto]
+	if target != nil {
+		for _, f := range presentFeatures {
+			if !target.BindsFeature(f) {
+				out = append(out, Warning{
+					Code:     "C101",
+					Severity: "info",
+					Feature:  f,
+					Message:  fmt.Sprintf("feature %q has no binding in %s and is not emitted", f, toProto),
+				})
+			}
+		}
+	}
+
+	if model != nil {
+		unsupported := model.UnsupportedFeatures(toProto)
+		for _, f := range unsupported {
+			if slices.Contains(presentFeatures, f) {
+				out = append(out, Warning{
+					Code:     "C201",
+					Severity: "warning",
+					Feature:  f,
+					Message:  fmt.Sprintf("model %s does not support %q on %s; request may fail", model.ID, f, toProto),
+				})
+			}
+		}
+	}
+
+	if fromProto != "" && fromProto != toProto && target != nil {
+		for _, blk := range target.Convert {
+			if blk.From != fromProto {
+				continue
+			}
+			for _, e := range blk.Entries {
+				switch e.Kind {
+				case "drop":
+					reason := e.Attrs["reason"].AsString()
+					if reason == "" {
+						reason = "no equivalent"
+					}
+					out = append(out, Warning{
+						Code:     "C102",
+						Severity: "warning",
+						Feature:  e.Src,
+						Message:  fmt.Sprintf("dropped in %s → %s: %s", fromProto, toProto, reason),
+					})
+				case "lossy":
+					out = append(out, Warning{
+						Code:     "C103",
+						Severity: "warning",
+						Feature:  e.Src,
+						Message:  fmt.Sprintf("lossy conversion: %s", e.Attrs["reason"].AsString()),
+					})
+				case "map":
+					fid := e.Attrs["fidelity"].AsString()
+					if fid != "" && fid != "exact" {
+						out = append(out, Warning{
+							Code:     "C104",
+							Severity: "info",
+							Feature:  e.Src,
+							Message:  fmt.Sprintf("approximate mapping (%s) via %s: %s", fid, e.Attrs["strategy"].AsString(), e.Attrs["note"].AsString()),
+						})
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Validate runs structural and semantic checks across all protocols and models in the catalog.
+func (c *Catalog) Validate() []Diagnostic {
+	var diags []Diagnostic
+	if c == nil {
+		return diags
+	}
+	add := func(code, sev, msg string) {
+		diags = append(diags, Diagnostic{Code: code, Severity: sev, Message: msg})
+	}
+	for _, id := range c.sortedIDs {
+		m := c.Models[id]
+		for _, p := range m.Protocols {
+			if _, ok := c.Protocols[p]; !ok {
+				add("E2002", "error", fmt.Sprintf("%s: undeclared protocol %q", id, p))
+			}
+		}
+		if ctx, okC := m.Map.Get("limits.context").AsInt(); okC {
+			if maxIn, okI := m.Map.Get("limits.max_input").AsInt(); okI && maxIn > ctx {
+				add("E3006", "error", fmt.Sprintf("%s: max_input (%d) exceeds context (%d)", id, maxIn, ctx))
+			}
+		}
+		if m.ReasoningDisableForbidden() && slices.Contains(m.ReasoningLevels(), "none") {
+			add("E3007", "error", fmt.Sprintf("%s: reasoning.levels contains 'none' while disable is forbidden", id))
+		}
+		if m.SupportsExplicitCache() {
+			if m.Map.Get("caching.explicit.kind").AsString() == "breakpoint" && m.Map.Get("caching.explicit.marker").AsString() == "" {
+				add("E3005", "error", fmt.Sprintf("%s: explicit breakpoint caching requires a marker", id))
+			}
+		}
+	}
+	return diags
+}

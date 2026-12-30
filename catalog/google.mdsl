@@ -1,0 +1,121 @@
+# google.mdsl — Google Gemini GenerateContent 模型契约
+# dateline: 2026-12-30（ai.google.dev）
+# Gemini 4 全系（Carbon / Neon / Helium）+ Flash Lite 档（Gemini 3.5 Flash Lite）：
+# 统一 1M（1,048,576）原生多模态上下文，thinking_level 字符串档位控制，隐式缓存 min 4096。
+
+model "google/gemini-4-carbon" {
+    doc: "Gemini 4 Carbon。1M 窗口；旗舰深度推理模型；thinkingLevel low/medium/high（默认 medium）。"
+    vendor: "Google"
+    family: "gemini-4"
+    protocols: [GeminiGenerateContent]
+    aliases: ["gemini-4-argon"]
+
+    capabilities {
+        input {
+            text: true
+            image: { formats: [png, jpeg, webp, heic, heif, gif, avif], sources: [base64, file_uri] }
+            audio: { in: true, formats: [audio_any, wav, s16le] }
+            video: { in: true, formats: [video_any], max_seconds: 3600 }
+            file:  { pdf: true, kinds: [txt, html, css, js, ts, csv, md, xml, json, ipynb], sources: [base64, file_uri] }
+        }
+        output { text: true }
+        tools {
+            functions: { parallel: true, strict: true, choice: [auto, any, none, validated] }
+            server: [google_search, code_execution, url_context, google_maps, file_search]
+        }
+        features { batch: false, logprobs: true, seed: true, prediction: false }
+    }
+
+    limits {
+        context:  1_048_576 tokens
+        max_output: 65_536 tokens
+        reasoning_counts_toward_output: true
+        overflow_behavior: reject_400
+    }
+
+    reasoning {
+        control: level
+        levels: [low, medium, high]
+        default_level: medium
+        disable: forbidden
+        visible: { thought_parts: true, reasoning_content: false }
+        encrypted: true
+        usage_field: "usageMetadata.thoughtsTokenCount"
+        restrictions: { temperature: any, top_p: any, top_k: free }
+    }
+
+    caching {
+        mode: both
+        implicit: { min_prefix: 4_096 tokens, guarantee: none,
+                    perturbation: [tools, system_instruction, safety_settings, model] }
+        explicit: {
+            kind: resource
+            resource_api: "POST /v1beta/cachedContents"
+            resource_fields: [model, contents, system_instruction, tools, ttl, expire_time, display_name]
+            ttl: ["1h"]
+            ttl_default: "1h"
+            reference_field: "cachedContent"
+            read_only_content: true
+            pricing: { write: none, read: discounted, storage: "$0.50 / 1M tokens / hour" }
+        }
+        isolation: project
+        usage_fields: { cached: "usageMetadata.cachedContentTokenCount" }
+        invalidated_by: [
+            { change: content_mutation, affects: everything },
+            { change: ttl_expiry,        affects: everything }
+        ]
+    }
+
+    echo {
+        unit: thought_part
+        rule: recommended, when: any_turn,          scope: all_history
+        rule: mandatory,  when: function_calling,   scope: current_turn_only
+        signature: thought_signature
+        echo_must_be_verbatim: true
+        echo_constraints: [keep_in_original_part, no_merging_signature_parts]
+        counts_as_input: true
+        state: server_state
+        state_fields: { resume: "previous_interaction_id" }
+    }
+}
+
+model "google/gemini-4-neon" {
+    doc: "Gemini 4 Neon。1M 窗口；均衡工程与代码主力；thinkingLevel low/medium/high/xhigh（默认 high）。"
+    vendor: "Google"
+    family: "gemini-4"
+    base: "google/gemini-4-carbon"
+    reasoning {
+        control: level
+        levels: [low, medium, high, xhigh]
+        default_level: high
+        disable: forbidden
+    }
+}
+
+model "google/gemini-helium" {
+    doc: "Gemini Helium。1M 窗口；高吞吐低延迟日常主力；thinkingLevel minimal..xhigh（默认 high）。"
+    vendor: "Google"
+    family: "gemini-4"
+    base: "google/gemini-4-carbon"
+    aliases: ["gemini-4-helium", "gemini-4-hydrogen"]
+    reasoning {
+        control: level
+        levels: [minimal, low, medium, high, xhigh]
+        default_level: high
+        disable: forbidden
+    }
+}
+
+model "google/gemini-3-5-flash-lite" {
+    doc: "Gemini 3.5 Flash Lite。1M 窗口；最低成本大吞吐档位；thinkingLevel minimal..high（默认 minimal）。"
+    vendor: "Google"
+    family: "gemini-3-5"
+    base: "google/gemini-4-carbon"
+    aliases: ["gemini-3.5-flash-lite"]
+    reasoning {
+        control: level
+        levels: [minimal, low, medium, high]
+        default_level: minimal
+        disable: allowed
+    }
+}

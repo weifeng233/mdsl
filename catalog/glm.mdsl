@@ -1,0 +1,73 @@
+# glm.mdsl — 智谱 GLM 契约（OpenAI 兼容 / Responses / Anthropic Message 三协议）
+# dateline: 2026-12-30（docs.bigmodel.cn / z.ai）
+# 关键事实：
+#   1. GLM-5.4 / GLM-5.3 / GLM-5.3-Flash 强制思考（disabled → 报错），effort 仅 low/high/max（默认 max）。
+#   2. preserved thinking：Coding Plan 默认开；标准 API 用 clear_thinking:false 开启，需原样回传 reasoning_content。
+#   3. 缓存为隐式自动，建议重复前缀 ≥500 token，异步生效。
+
+model "zhipu/glm-5-4" {
+    doc: "GLM-5.4。Loop Transformer 旗舰；1M 上下文，128K 输出；原生多模态含视频与文件；强制思考。"
+    vendor: "Zhipu"
+    family: "glm-5"
+    protocols: [OpenAIChatCompletions, OpenAIResponses, AnthropicMessages]
+    aliases: ["glm-5.4"]
+
+    capabilities {
+        input {
+            text: true
+            image: { sources: [base64, url] }
+            video: { in: true, sources: [url] }
+            file:  { pdf: true, sources: [base64, file_url] }
+        }
+        output { text: true }
+        tools  { functions: { parallel: true } }
+        features { batch: true, seed: true }
+    }
+
+    limits { context: 1_000_000 tokens, max_output: 128_000 tokens,
+             reasoning_counts_toward_output: true }
+
+    reasoning {
+        control: [toggle, effort]
+        levels: [low, high, max]
+        level_mapping: { minimal: low, low: low, medium: high, high: high, xhigh: max, max: max }
+        default_level: max
+        disable: forbidden
+        visible: { reasoning_content: true }
+        restrictions: { temperature: must_be_1 }
+    }
+
+    caching {
+        mode: implicit
+        implicit: { min_prefix: 500 tokens, guarantee: none, asynchronous: true,
+                    note: "建议创建请求完成后再试命中；≥500 token 重复前缀才可能命中" }
+        isolation: account
+        usage_fields: { cached: "usage.prompt_tokens_details.cached_tokens" }
+    }
+
+    echo {
+        unit: reasoning_content
+        rule: mandatory,  when: tool_use_turn,  scope: all_history
+        rule: recommended, when: any_turn,      scope: all_history
+        signature: none
+        echo_must_be_verbatim: true
+        counts_as_input: true
+        state: stateless
+    }
+}
+
+model "zhipu/glm-5-3" {
+    doc: "GLM-5.3。1M 上下文，128K 输出；强制思考；effort low/high/max（默认 max）。"
+    vendor: "Zhipu"
+    family: "glm-5"
+    base: "zhipu/glm-5-4"
+    aliases: ["glm-5.3"]
+}
+
+model "zhipu/glm-5-3-flash" {
+    doc: "GLM-5.3-Flash。320B/18B 稀疏线性注意力 MoE；1M 上下文，128K 输出；强制思考。"
+    vendor: "Zhipu"
+    family: "glm-5"
+    base: "zhipu/glm-5-4"
+    aliases: ["glm-5.3-flash", "glm-5p3-flash"]
+}

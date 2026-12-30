@@ -1,0 +1,467 @@
+# protocols.mdsl — 四大线格式及其两两转换表
+# 数据来源：ZenMux protocol-conversion（rosetta-ai，2026-10 快照）+
+# OpenAI / Anthropic / Google 官方字段（2026-10 快照）。
+# convert 表按「目标协议」组织：读作「从 X 进来怎么落位」。
+# 同一协议的 convert 块内，一个 (源,目标) 只出现一次。
+
+protocol OpenAIChatCompletions {
+    doc: "OpenAI Chat Completions（/v1/chat/completions）——事实上的行业通用格式，多数厂商以它为兼容底座"
+    endpoint: "POST /v1/chat/completions"
+    auth: bearer
+    stream: sse
+
+    request_fields {
+        "model"                 { binds: null, required: true }
+        "messages"              { binds: null, required: true }
+        "max_completion_tokens" { binds: "limits.max_output", kind: tokens }
+        "max_tokens"            { binds: "limits.max_output", kind: tokens, deprecated: true }
+        "temperature"           { binds: "sampling.temperature", kind: float, range: [0, 2] }
+        "top_p"                 { binds: "sampling.top_p", kind: float }
+        "n"                     { binds: "sampling.candidates", kind: int }
+        "stop"                  { binds: "sampling.stop_sequences", kind: list }
+        "seed"                  { binds: "sampling.seed", kind: int }
+        "frequency_penalty"     { binds: "sampling.penalty.frequency", kind: float }
+        "presence_penalty"      { binds: "sampling.penalty.presence", kind: float }
+        "logprobs"              { binds: "io.logprobs", kind: bool }
+        "top_logprobs"          { binds: "io.logprobs", kind: int }
+        "reasoning_effort"      { binds: "reasoning.effort", kind: enum }
+        "verbosity"             { binds: "reasoning.verbosity", kind: enum }
+        "modalities"            { binds: "output.modalities", kind: list }
+        "audio"                 { binds: "output.modalities", kind: map }
+        "tools"                 { binds: "tools.functions", kind: list }
+        "tool_choice"           { binds: "tools.choice", kind: any }
+        "parallel_tool_calls"   { binds: "tools.parallel", kind: bool }
+        "response_format"       { binds: "output.json_schema", kind: map }
+        "web_search_options"    { binds: "web_search", kind: map }
+        "stream"                { binds: "io.stream", kind: bool }
+        "prompt_cache_key"      { binds: "cache.key", kind: string }
+        "service_tier"          { binds: "state.service_tier", kind: enum }
+        "user"                  { binds: "state.metadata.user", kind: string, deprecated: true }
+        "safety_identifier"     { binds: "safety.identifier", kind: string }
+        "store"                 { binds: "state.store", kind: bool }
+        "metadata"              { binds: "state.metadata", kind: map }
+    }
+
+    response_fields {
+        content:   "choices[0].message.content"
+        reasoning: "choices[0].message.reasoning"
+        tool_calls:"choices[0].message.tool_calls"
+        finish:    "choices[0].finish_reason"
+    }
+    stop_reasons { natural: stop, length: length, filtered: content_filter,
+                   tools: tool_calls, function_call: function_call }
+    reasoning_output { field: "message.reasoning", encrypted: null }
+    usage_fields {
+        input:     "usage.prompt_tokens"
+        output:    "usage.completion_tokens"
+        cached:    "usage.prompt_tokens_details.cached_tokens"
+        written:   "usage.prompt_tokens_details.cache_write_tokens"
+        reasoning: "usage.completion_tokens_details.reasoning_tokens"
+    }
+    stream_events { text: "chunk delta", reasoning: "reasoning delta", tool: "tool_calls delta",
+                    usage: "final chunk when stream_options.include_usage" }
+
+    convert from AnthropicMessages {
+        rename "max_tokens"           -> "max_completion_tokens" { note: "推理模型用新字段；目标缺省 4096" }
+        bind   "tools"                -> "tools"                  { note: "input_schema → parameters" }
+        map    "tool_choice"          -> "tool_choice"            { strategy: tool_choice_ant_to_oai }
+        map    "thinking"             -> "reasoning_effort"       { strategy: effort_from_budget, fidelity: approximate }
+        rename "stop_sequences"       -> "stop"
+        rename "output_config.format" -> "response_format"
+        rename "metadata.user_id"     -> "user"
+        map    "service_tier"         -> "service_tier"           { note: "standard_only → default" }
+        bind   "stream"               -> "stream"                 { note: "默认带 stream_options.include_usage" }
+        drop   "top_k"                { reason: "Chat Completions 无 top_k" }
+        drop   "cache_control"        { reason: "目标协议无块级断点；缓存键改用 prompt_cache_key" }
+    }
+
+    convert from OpenAIResponses {
+        rename "max_output_tokens"    -> "max_completion_tokens"
+        rename "instructions"         -> "messages[system]"
+        bind   "input"                -> "messages"               { strategy: input_items_to_messages }
+        bind   "tools"                -> "tools"
+        map    "reasoning.effort"     -> "reasoning_effort"       { fidelity: exact }
+        rename "text.format"          -> "response_format"
+        rename "text.verbosity"       -> "verbosity"
+        bind   "metadata"             -> "metadata"
+        bind   "prompt_cache_key"     -> "prompt_cache_key"
+        bind   "safety_identifier"    -> "safety_identifier"
+        bind   "stream"               -> "stream"
+        map    "include"              -> "top_logprobs"           { note: "logprobs 相关 include → top_logprobs=20" }
+        drop   "previous_response_id" { reason: "有状态续接字段；目标为无状态格式，客户端需 replay input items" }
+    }
+
+    convert from GeminiGenerateContent {
+        rename "config.systemInstruction"        -> "messages[system]"
+        bind   "contents"                        -> "messages"     { note: "model 角色 → assistant" }
+        rename "config.maxOutputTokens"          -> "max_completion_tokens"
+        rename "config.temperature"              -> "temperature"
+        rename "config.topP"                     -> "top_p"
+        rename "config.stopSequences"            -> "stop"
+        rename "config.seed"                     -> "seed"
+        rename "config.frequencyPenalty"         -> "frequency_penalty"
+        rename "config.presencePenalty"          -> "presence_penalty"
+        rename "config.candidateCount"           -> "n"
+        rename "config.responseLogprobs"         -> "logprobs"
+        rename "config.logprobs"                 -> "top_logprobs"
+        bind   "config.tools[].functionDeclarations" -> "tools"    { note: "走 parametersJsonSchema" }
+        rename "config.tools[].googleSearch"     -> "web_search_options"
+        map    "config.toolConfig"               -> "tool_choice"  { strategy: tool_choice_gemini_to_oai }
+        rename "config.responseMimeType"         -> "response_format"
+        map    "config.thinkingConfig"           -> "reasoning_effort" { strategy: effort_from_budget, fidelity: approximate }
+        drop   "config.safetySettings"           { reason: "无对应字段" }
+        drop   "config.cachedContent"            { reason: "显式缓存资源不参与请求体转换" }
+        drop   "config.responseModalities"       { reason: "目标用 modalities 表达，语义不完全对齐" }
+    }
+}
+
+protocol AnthropicMessages {
+    doc: "Anthropic Messages（/v1/messages）——block 化内容模型 + 显式缓存断点 + thinking block 回传"
+    endpoint: "POST /v1/messages"
+    auth: bearer                          # Authorization: Bearer 或 x-api-key + anthropic-version
+    stream: sse
+
+    request_fields {
+        "model"                { binds: null, required: true }
+        "messages"             { binds: null, required: true }
+        "system"               { binds: null }                    # string 或 text block 数组
+        "max_tokens"           { binds: "limits.max_output", kind: tokens, required: true }
+        "temperature"          { binds: "sampling.temperature", kind: float, deprecated: true }
+        "top_p"                { binds: "sampling.top_p", kind: float, deprecated: true }
+        "top_k"                { binds: "sampling.top_k", kind: int, deprecated: true }
+        "stop_sequences"       { binds: "sampling.stop_sequences", kind: list }
+        "tools"                { binds: "tools.functions", kind: list }
+        "tool_choice"          { binds: "tools.choice", kind: any }
+        "thinking"             { binds: "reasoning.enabled", kind: map }     # 同时承载 budget_tokens
+        "output_config.effort" { binds: "reasoning.effort", kind: enum }
+        "output_config.format" { binds: "output.json_schema", kind: map }
+        "cache_control"        { binds: "cache.breakpoint", kind: map }      # 块级（ttl 在标记内）
+        "cache_control.ttl"    { binds: "cache.ttl", kind: enum }
+        "service_tier"         { binds: "state.service_tier", kind: enum }
+        "metadata.user_id"     { binds: "state.metadata.user", kind: string }
+        "stream"               { binds: "io.stream", kind: bool }
+    }
+
+    response_fields {
+        content:   "content[].text"
+        reasoning: "content[].thinking"
+        tool_calls:"content[].tool_use"
+        finish:    "stop_reason"
+    }
+    stop_reasons { natural: end_turn, length: max_tokens, tools: tool_use,
+                   filtered: refusal, context_window_exceeded: model_context_window_exceeded,
+                   other: pause_turn, stop_sequence: stop_sequence }
+    reasoning_output { field: "content[].thinking", encrypted: "content[].thinking.signature" }
+    usage_fields {
+        input:     "usage.input_tokens"
+        output:    "usage.output_tokens"
+        cached:    "usage.cache_read_input_tokens"
+        written:   "usage.cache_creation_input_tokens"
+        reasoning: "usage.output_tokens_details.thinking_tokens"
+    }
+    stream_events { text: "content_block_delta", reasoning: "content_block_delta(signature_delta)",
+                    tool: "content_block_start/stop", usage: "message_delta" }
+
+    convert from OpenAIChatCompletions {
+        rename "max_completion_tokens" -> "max_tokens"     { note: "目标缺省 4096" }
+        rename "messages[system]"       -> "system"        { strategy: join_system_text }
+        bind   "messages"               -> "messages"      { strategy: messages_to_blocks }
+        bind   "tools"                  -> "tools"         { note: "parameters → input_schema" }
+        map    "tool_choice"            -> "tool_choice"   { strategy: tool_choice_oai_to_ant }
+        map    "parallel_tool_calls"    -> "tool_choice.disable_parallel_tool_use" { strategy: invert_bool }
+        rename "web_search_options"     -> "tools[web_search_20250305]"
+        rename "response_format"        -> "output_config.format"
+        map    "reasoning_effort"       -> "thinking"      { strategy: budget_from_effort, fidelity: approximate }
+        bind   "user"                   -> "metadata.user_id"
+        map    "service_tier"           -> "service_tier"  { note: "仅转发 auto / standard_only" }
+        bind   "stream"                 -> "stream"
+        drop   "frequency_penalty"      { reason: "无对应字段" }
+        drop   "presence_penalty"       { reason: "无对应字段" }
+        drop   "seed"                   { reason: "无对应字段" }
+        drop   "n"                      { reason: "无对应字段" }
+        drop   "logprobs"               { reason: "无对应字段" }
+        drop   "top_logprobs"           { reason: "无对应字段" }
+        drop   "logit_bias"             { reason: "无对应字段" }
+        lossy  "messages[].file"        { reason: "OpenAI file part → 目标仅支持 document 块；不支持的格式退化为占位文本" }
+    }
+
+    convert from OpenAIResponses {
+        rename "max_output_tokens"      -> "max_tokens"    { note: "目标缺省 4096" }
+        rename "instructions"           -> "system"
+        bind   "input"                  -> "messages"      { strategy: input_items_to_blocks }
+        bind   "tools"                  -> "tools"
+        map    "tool_choice"            -> "tool_choice"   { strategy: tool_choice_oai_to_ant }
+        map    "reasoning.effort"       -> "thinking"      { strategy: budget_from_effort, fidelity: approximate }
+        rename "text.format"            -> "output_config.format"
+        rename "metadata.user_id"       -> "metadata.user_id"
+        map    "service_tier"           -> "service_tier"  { note: "仅转发 auto / standard_only" }
+        bind   "stream"                 -> "stream"
+        drop   "stop_sequences"         { reason: "Responses 无 stop 概念；该字段本就来自上游" }
+        drop   "top_k"                  { reason: "无对应字段" }
+        drop   "previous_response_id"   { reason: "有状态续接字段，目标不认" }
+        drop   "prompt_cache_key"       { reason: "Anthropic 侧用 cache_control 断点而非缓存键" }
+        drop   "prompt_cache_retention" { reason: "同上" }
+        drop   "safety_identifier"      { reason: "无对应字段" }
+    }
+
+    convert from GeminiGenerateContent {
+        rename "config.systemInstruction" -> "system"
+        bind   "contents"                 -> "messages"     { strategy: contents_to_blocks }
+        rename "config.maxOutputTokens"   -> "max_tokens"   { note: "目标缺省 4096" }
+        rename "config.temperature"       -> "temperature"
+        rename "config.topP"              -> "top_p"
+        rename "config.topK"              -> "top_k"
+        rename "config.stopSequences"     -> "stop_sequences"
+        bind   "config.tools[].functionDeclarations" -> "tools"
+        rename "config.tools[].googleSearch" -> "tools[web_search_20250305]"
+        map    "config.toolConfig"        -> "tool_choice"  { strategy: tool_choice_gemini_to_ant }
+        map    "config.thinkingConfig"    -> "thinking"     { strategy: thinking_config_to_anthropic }
+        rename "config.responseMimeType"  -> "output_config.format"
+        drop   "metadata"                 { reason: "无对应字段" }
+        drop   "config.seed"              { reason: "无对应字段" }
+        drop   "config.frequencyPenalty"  { reason: "无对应字段" }
+        drop   "config.presencePenalty"   { reason: "无对应字段" }
+        drop   "config.candidateCount"    { reason: "无对应字段" }
+        drop   "config.safetySettings"    { reason: "无对应字段" }
+        drop   "config.cachedContent"     { reason: "显式缓存资源不参与请求体转换" }
+        lossy  "document sources"         { reason: "Gemini document → Anthropic document；其他 source 类型退化为占位文本" }
+    }
+}
+
+protocol OpenAIResponses {
+    doc: "OpenAI Responses（/v1/responses）——item 列表输入、reasoning item 密文回传、服务端状态"
+    endpoint: "POST /v1/responses"
+    auth: bearer
+    stream: sse
+
+    request_fields {
+        "model"                 { binds: null, required: true }
+        "input"                 { binds: null }                    # string 或 item 数组
+        "instructions"          { binds: null }
+        "max_output_tokens"     { binds: "limits.max_output", kind: tokens }
+        "temperature"           { binds: "sampling.temperature", kind: float }
+        "top_p"                 { binds: "sampling.top_p", kind: float }
+        "reasoning"             { binds: "reasoning.enabled", kind: map }   # effort/mode/context/summary
+        "reasoning.effort"      { binds: "reasoning.effort", kind: enum }
+        "reasoning.summary"     { binds: "reasoning.summary", kind: enum }
+        "text"                  { binds: "output.modalities", kind: map }   # format + verbosity
+        "text.format"           { binds: "output.json_schema", kind: map }
+        "text.verbosity"        { binds: "reasoning.verbosity", kind: enum }
+        "tools"                 { binds: "tools.functions", kind: list }
+        "tool_choice"           { binds: "tools.choice", kind: any }
+        "parallel_tool_calls"   { binds: "tools.parallel", kind: bool }
+        "include"               { binds: "io.logprobs", kind: list }
+        "prompt_cache_key"      { binds: "cache.key", kind: string }
+        "prompt_cache_breakpoint" { binds: "cache.breakpoint", kind: map }
+        "prompt_cache_options"  { binds: "cache.ttl", kind: map }
+        "previous_response_id"  { binds: "state.previous_id", kind: string }
+        "conversation"          { binds: "state.thread", kind: any }
+        "store"                 { binds: "state.store", kind: bool }
+        "service_tier"          { binds: "state.service_tier", kind: enum }
+        "metadata"              { binds: "state.metadata", kind: map }
+        "safety_identifier"     { binds: "safety.identifier", kind: string }
+        "stream"                { binds: "io.stream", kind: bool }
+    }
+
+    response_fields {
+        content:   "output[].content[].text"
+        reasoning: "output[type=reasoning]"
+        tool_calls:"output[type=function_call]"
+        finish:    "status"
+    }
+    stop_reasons { natural: completed, length: incomplete, filtered: failed,
+                   tools: completed }
+    reasoning_output { field: "output[].reasoning", encrypted: "output[].reasoning.encrypted_content" }
+    usage_fields {
+        input:     "usage.input_tokens"
+        output:    "usage.output_tokens"
+        cached:    "usage.input_tokens_details.cached_tokens"
+        written:   "usage.input_tokens_details.cache_write_tokens"
+        reasoning: "usage.output_tokens_details.reasoning_tokens"
+    }
+    stream_events { text: "response.output_text.delta", reasoning: "response.reasoning.delta",
+                    tool: "response.function_call.delta", usage: "response.completed" }
+
+    convert from OpenAIChatCompletions {
+        rename "messages[system]"      -> "instructions"
+        bind   "messages"              -> "input"           { strategy: messages_to_input_items }
+        rename "max_completion_tokens" -> "max_output_tokens"
+        bind   "temperature"           -> "temperature"
+        bind   "top_p"                 -> "top_p"
+        bind   "tools"                 -> "tools"
+        map    "tool_choice"           -> "tool_choice"     { strategy: tool_choice_oai_to_oai }
+        bind   "parallel_tool_calls"   -> "parallel_tool_calls"
+        map    "reasoning_effort"      -> "reasoning.effort"{ fidelity: exact }
+        rename "verbosity"             -> "text.verbosity"
+        rename "response_format"       -> "text.format"
+        rename "web_search_options"    -> "tools[web_search]"
+        bind   "metadata"              -> "metadata"
+        bind   "prompt_cache_key"      -> "prompt_cache_key"
+        bind   "service_tier"          -> "service_tier"
+        bind   "stream"               -> "stream"
+        map    "top_logprobs"          -> "include"         { note: "请求 logprobs 相关输出" }
+        drop   "frequency_penalty"     { reason: "无对应字段" }
+        drop   "presence_penalty"      { reason: "无对应字段" }
+        drop   "seed"                  { reason: "无对应字段" }
+        drop   "n"                     { reason: "无对应字段" }
+        drop   "logprobs"              { reason: "无对应字段" }
+        drop   "stop"                  { reason: "Responses 无 stop 字段（重要且有悖直觉）" }
+    }
+
+    convert from AnthropicMessages {
+        rename "max_tokens"            -> "max_output_tokens" { note: "目标缺省 4096" }
+        rename "system"                -> "instructions"
+        bind   "messages"              -> "input"             { strategy: blocks_to_input_items }
+        bind   "tools"                 -> "tools"
+        map    "tool_choice"           -> "tool_choice"       { strategy: tool_choice_ant_to_oai }
+        map    "thinking"              -> "reasoning"         { strategy: budget_from_effort_inverse, fidelity: approximate }
+        rename "output_config.format"  -> "text.format"
+        rename "metadata.user_id"      -> "metadata.user_id"
+        bind   "service_tier"          -> "service_tier"
+        bind   "stream"                -> "stream"
+        drop   "stop_sequences"        { reason: "Responses 无 stop 字段" }
+        drop   "top_k"                 { reason: "无对应字段" }
+        drop   "cache_control"         { reason: "Anthropic 断点不被转换；改用 prompt_cache_key" }
+    }
+
+    convert from GeminiGenerateContent {
+        rename "config.systemInstruction" -> "instructions"
+        bind   "contents"                 -> "input"        { strategy: contents_to_input_items }
+        rename "config.maxOutputTokens"   -> "max_output_tokens"
+        rename "config.temperature"       -> "temperature"
+        rename "config.topP"              -> "top_p"
+        bind   "config.tools[].functionDeclarations" -> "tools"
+        rename "config.tools[].googleSearch" -> "tools[web_search_preview]"
+        map    "config.toolConfig"        -> "tool_choice"  { strategy: tool_choice_gemini_to_oai }
+        map    "config.thinkingConfig"    -> "reasoning"    { strategy: budget_to_effort, fidelity: approximate }
+        rename "config.responseMimeType"  -> "text.format"
+        map    "config.responseLogprobs"  -> "include"      { note: "映射到 logprobs 相关 include" }
+        drop   "metadata"                 { reason: "无对应字段" }
+        drop   "parallel_tool_calls"      { reason: "Gemini 无此概念" }
+        drop   "prompt_cache_key"         { reason: "Gemini 无缓存键" }
+        drop   "safety_identifier"        { reason: "无对应字段" }
+        drop   "config.seed"              { reason: "无对应字段" }
+        drop   "config.frequencyPenalty"  { reason: "无对应字段" }
+        drop   "config.presencePenalty"   { reason: "无对应字段" }
+        drop   "config.candidateCount"    { reason: "无对应字段" }
+        drop   "config.safetySettings"    { reason: "无对应字段" }
+        drop   "config.cachedContent"     { reason: "显式缓存资源不参与请求体转换" }
+    }
+}
+
+protocol GeminiGenerateContent {
+    doc: "Google Gemini GenerateContent（/v1beta/{model}:generateContent）——parts 化多模态 + 思考签名 + 显式缓存资源"
+    endpoint: "POST /v1beta/{model=models/*}:generateContent"
+    auth: query_key
+    stream: sse
+
+    request_fields {
+        "model"                    { binds: null, required: true }
+        "contents"                 { binds: null, required: true }     # role: user|model
+        "config.systemInstruction" { binds: null }
+        "config.maxOutputTokens"   { binds: "limits.max_output", kind: tokens }
+        "config.temperature"       { binds: "sampling.temperature", kind: float, range: [0, 2] }
+        "config.topP"              { binds: "sampling.top_p", kind: float }
+        "config.topK"              { binds: "sampling.top_k", kind: int }
+        "config.stopSequences"     { binds: "sampling.stop_sequences", kind: list }
+        "config.seed"              { binds: "sampling.seed", kind: int }
+        "config.frequencyPenalty"  { binds: "sampling.penalty.frequency", kind: float }
+        "config.presencePenalty"   { binds: "sampling.penalty.presence", kind: float }
+        "config.candidateCount"    { binds: "sampling.candidates", kind: int }
+        "config.responseLogprobs"  { binds: "io.logprobs", kind: bool }
+        "config.logprobs"          { binds: "io.logprobs", kind: int }
+        "config.responseMimeType"  { binds: "output.json_schema", kind: string }
+        "config.responseJsonSchema"{ binds: "output.json_schema", kind: map }
+        "config.thinkingConfig"    { binds: "reasoning.enabled", kind: map }   # thinkingBudget / thinkingLevel / includeThoughts
+        "config.responseModalities"{ binds: "output.modalities", kind: list }
+        "config.tools"             { binds: "tools.functions", kind: list }   # functionDeclarations / googleSearch / codeExecution
+        "config.toolConfig"        { binds: "tools.choice", kind: map }
+        "config.safetySettings"    { binds: null, kind: list }
+        "config.cachedContent"     { binds: "cache.resource", kind: string }
+        "cachedContent"            { binds: "cache.resource", kind: string }
+        "serviceTier"              { binds: "state.service_tier", kind: enum }
+        "labels"                   { binds: "state.metadata", kind: map }
+    }
+
+    response_fields {
+        content:   "candidates[].content.parts[].text"
+        reasoning: "candidates[].content.parts[thought=true]"
+        tool_calls:"candidates[].content.parts[].functionCall"
+        finish:    "candidates[].finishReason"
+    }
+    stop_reasons { natural: STOP, length: MAX_TOKENS, filtered: SAFETY,
+                   tools: STOP, other: OTHER, function_call: MALFORMED_FUNCTION_CALL,
+                   context_window_exceeded: MAX_TOKENS }
+    reasoning_output { field: "parts[].thought", encrypted: "parts[].thoughtSignature" }
+    usage_fields {
+        input:     "usageMetadata.promptTokenCount"
+        output:    "usageMetadata.candidatesTokenCount"
+        cached:    "usageMetadata.cachedContentTokenCount"
+        written:   ""
+        reasoning: "usageMetadata.thoughtsTokenCount"
+    }
+    stream_events { text: "streamGenerateContent chunk", reasoning: "thought part chunk",
+                    tool: "functionCall part chunk", usage: "final chunk usageMetadata" }
+
+    convert from OpenAIChatCompletions {
+        rename "messages[system]"              -> "config.systemInstruction"
+        bind   "messages"                      -> "contents"        { strategy: messages_to_contents }
+        rename "max_completion_tokens"         -> "config.maxOutputTokens"
+        rename "temperature"                   -> "config.temperature"
+        rename "top_p"                         -> "config.topP"
+        rename "stop"                          -> "config.stopSequences"
+        rename "seed"                          -> "config.seed"
+        rename "frequency_penalty"             -> "config.frequencyPenalty"
+        rename "presence_penalty"              -> "config.presencePenalty"
+        rename "n"                             -> "config.candidateCount"
+        rename "logprobs"                      -> "config.responseLogprobs"
+        rename "top_logprobs"                  -> "config.logprobs"
+        bind   "tools"                         -> "config.tools[].functionDeclarations" { note: "走 parametersJsonSchema" }
+        rename "web_search_options"            -> "config.tools[].googleSearch"
+        map    "tool_choice"                   -> "config.toolConfig.functionCallingConfig" { strategy: tool_choice_oai_to_gemini }
+        rename "response_format"               -> "config.responseMimeType"    { note: "json_schema → application/json + responseJsonSchema" }
+        map    "reasoning_effort"              -> "config.thinkingConfig"      { strategy: effort_to_thinking_budget, fidelity: approximate }
+        map    "image_url(base64)"             -> "inlineData"                 { note: "base64 → 内联字节", part_shape: true }
+        map    "image_url(url)"                -> "fileData"                   { note: "URL → fileUri", part_shape: true }
+        map    "file"                          -> "inlineData"                 { note: "或 fileData", part_shape: true }
+        map    "input_audio"                   -> "inlineData"                 { part_shape: true }
+        drop   "logit_bias"                    { reason: "无对应字段" }
+        drop   "user"                          { reason: "无对应字段" }
+    }
+
+    convert from AnthropicMessages {
+        rename "system"                        -> "config.systemInstruction"
+        bind   "messages"                      -> "contents"        { strategy: blocks_to_contents }
+        rename "max_tokens"                    -> "config.maxOutputTokens"
+        rename "temperature"                   -> "config.temperature"
+        rename "top_p"                         -> "config.topP"
+        rename "top_k"                         -> "config.topK"
+        rename "stop_sequences"                -> "config.stopSequences"
+        bind   "tools"                         -> "config.tools[].functionDeclarations"
+        rename "tools[web_search_20250305]"    -> "config.tools[].googleSearch"
+        map    "tool_choice"                   -> "config.toolConfig.functionCallingConfig" { strategy: tool_choice_ant_to_gemini }
+        map    "thinking"                      -> "config.thinkingConfig"     { strategy: budget_from_thinking, fidelity: approximate }
+        rename "output_config.format"          -> "config.responseMimeType"
+        drop   "metadata"                      { reason: "无对应字段" }
+        drop   "cache_control"                 { reason: "Gemini 侧断点不适用；显式缓存走 cachedContents 资源" }
+    }
+
+    convert from OpenAIResponses {
+        rename "instructions"                  -> "config.systemInstruction"
+        bind   "input"                         -> "contents"        { strategy: input_items_to_contents }
+        rename "max_output_tokens"             -> "config.maxOutputTokens"
+        rename "temperature"                   -> "config.temperature"
+        rename "top_p"                         -> "config.topP"
+        bind   "tools"                         -> "config.tools[].functionDeclarations"
+        rename "tools[web_search]"             -> "config.tools[].googleSearch"
+        map    "tool_choice"                   -> "config.toolConfig.functionCallingConfig" { strategy: tool_choice_oai_to_gemini }
+        map    "reasoning.effort"              -> "config.thinkingConfig"      { strategy: effort_to_thinking_budget, fidelity: approximate }
+        rename "text.format"                   -> "config.responseMimeType"
+        map    "include"                       -> "config.responseLogprobs"    { note: "映射到 logprobs 相关输出" }
+        drop   "metadata"                      { reason: "无对应字段" }
+        drop   "previous_response_id"          { reason: "Gemini 无有状态续接字段（Interactions API 另论）" }
+        drop   "parallel_tool_calls"           { reason: "Gemini 无此概念" }
+        drop   "prompt_cache_key"              { reason: "Gemini 无缓存键" }
+        drop   "safety_identifier"             { reason: "无对应字段" }
+    }
+}

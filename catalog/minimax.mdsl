@@ -1,0 +1,61 @@
+# minimax.mdsl — MiniMax 契约（OpenAI 兼容 + Anthropic 兼容 + Responses）
+# dateline: 2026-12-30（platform.minimax.io）
+# 关键事实：M4 与 M3.1-Flash 均强制思考（关闭 → 400），reasoning_effort 支持 low..max；
+# 被动缓存自动开启；Anthropic 兼容端点支持显式 cache_control（二选一）。
+
+model "minimax/MiniMax-M4" {
+    doc: "MiniMax M4。1M 上下文，128K 输出；旗舰多模态长程编码模型；强制自适应思考。"
+    vendor: "MiniMax"
+    family: "M4"
+    protocols: [OpenAIChatCompletions, OpenAIResponses, AnthropicMessages]
+    aliases: ["MiniMax-M4-Highspeed", "minimax-m4"]
+
+    capabilities {
+        input {
+            text: true
+            image: { sources: [base64, url] }
+            video: { in: true, sources: [url] }
+        }
+        output { text: true }
+        tools  { functions: { parallel: true } }
+        features { batch: true, seed: true }
+    }
+
+    limits { context: 1_000_000 tokens, max_output: 128_000 tokens,
+             reasoning_counts_toward_output: true }
+
+    reasoning {
+        control: adaptive
+        levels: [low, medium, high, xhigh, max]
+        default_level: max
+        disable: forbidden
+        visible: { reasoning_content: true }
+        usage_field: "usage.completion_tokens_details.reasoning_tokens"
+    }
+
+    caching {
+        mode: implicit
+        implicit: { min_prefix: 1 tokens, guarantee: none,
+                    note: "被动缓存自动识别重复上下文，无改调用方式、无开关" }
+        explicit: { note: "Anthropic 兼容端点可显式 cache_control，与被动模式二选一" }
+        isolation: account
+        usage_fields: { cached: "usage.prompt_tokens_details.cached_tokens" }
+    }
+
+    echo {
+        unit: reasoning_content
+        rule: recommended, when: any_turn, scope: all_history
+        signature: none
+        counts_as_input: true
+        state: stateless
+    }
+}
+
+model "minimax/MiniMax-M3-1-Flash" {
+    doc: "MiniMax M3.1 Flash（GA）。1M 上下文；稀疏注意力 + DSpark 投机解码高速多模态编码模型。"
+    vendor: "MiniMax"
+    family: "M3"
+    base: "minimax/MiniMax-M4"
+    aliases: ["MiniMax-M3.1-Flash", "minimax-m3.1-flash", "minimax-m3p1-flash"]
+    limits { context: 1_000_000 tokens, max_output: 65_536 tokens }
+}
