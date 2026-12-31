@@ -76,6 +76,21 @@ func (p *Protocol) BindsFeature(feature string) bool {
 	return false
 }
 
+// FieldBinding returns the canonical feature name bound to a protocol request field, if any.
+func (p *Protocol) FieldBinding(fieldName string) string {
+	if p == nil || p.Map == nil {
+		return ""
+	}
+	rfNode := p.Map["request_fields"]
+	if rfNode == nil {
+		return ""
+	}
+	if def := rfNode.Map()[fieldName]; def != nil {
+		return def.Get("binds").AsString()
+	}
+	return ""
+}
+
 // BoundFeatures returns the set of canonical feature names bound by this protocol.
 func (p *Protocol) BoundFeatures() map[string]bool {
 	out := map[string]bool{}
@@ -1024,11 +1039,20 @@ func (c *Catalog) ConversionWarnings(fromProto, toProto string, model *Model, pr
 	}
 
 	if fromProto != "" && fromProto != toProto && target != nil {
+		source := c.Protocols[fromProto]
+		filterByPresent := presentFeatures != nil
 		for _, blk := range target.Convert {
 			if blk.From != fromProto {
 				continue
 			}
 			for _, e := range blk.Entries {
+				if filterByPresent {
+					bound := source.FieldBinding(e.Src)
+					present := slices.Contains(presentFeatures, e.Src) || (bound != "" && slices.Contains(presentFeatures, bound))
+					if !present {
+						continue
+					}
+				}
 				switch e.Kind {
 				case "drop":
 					reason := e.Attrs["reason"].AsString()

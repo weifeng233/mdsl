@@ -102,6 +102,23 @@ func TestConversionWarningsAndOverrides(t *testing.T) {
 	if !hasC201 || !hasC102 {
 		t.Fatalf("expected C201 and C102 warnings, got %+v", warns)
 	}
+	// Fields not present in the request must not produce false-positive C102 warnings.
+	noPrev := cat.ConversionWarnings(ProtoOpenAIResponses, ProtoOpenAIChat, nil, []string{"limits.max_output", "tools.functions"})
+	for _, w := range noPrev {
+		if w.Code == "C102" && w.Feature == "previous_response_id" {
+			t.Fatalf("unexpected false-positive C102 for absent previous_response_id: %+v", noPrev)
+		}
+	}
+	withPrev := cat.ConversionWarnings(ProtoOpenAIResponses, ProtoOpenAIChat, nil, []string{"state.previous_id"})
+	foundPrev := false
+	for _, w := range withPrev {
+		if w.Code == "C102" && w.Feature == "previous_response_id" {
+			foundPrev = true
+		}
+	}
+	if !foundPrev {
+		t.Fatalf("expected C102 when state.previous_id is present, got %+v", withPrev)
+	}
 }
 
 func TestScopedSubscriptionOverrideAndOverlay(t *testing.T) {
