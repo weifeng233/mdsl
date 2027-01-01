@@ -298,8 +298,15 @@ func resolveCatalogOverlay(
 				return existing, "", nil
 			}
 			if base != nil {
-				if aliasHit := base.FindModel(id); aliasHit != nil {
-					return aliasHit, "", nil
+				if exactHit := base.FindModelExact(id); exactHit != nil {
+					return exactHit, "", nil
+				}
+				// Qualified "provider/model" base references require an exact match;
+				// never silently fall back to an unrelated vendor via bare-name guessing.
+				if !strings.Contains(id, "/") {
+					if aliasHit := base.FindModel(id); aliasHit != nil {
+						return aliasHit, "", nil
+					}
 				}
 			}
 			return nil, "E2001", fmt.Errorf("mdsl: unknown base model %q", id)

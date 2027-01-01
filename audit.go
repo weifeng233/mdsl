@@ -51,6 +51,7 @@ type TraceRequest struct {
 	CacheKey         string         `json:"cache_key,omitempty"`
 	Stream           bool           `json:"stream,omitempty"`
 	TokensEst        int            `json:"tokens_est,omitempty"`
+	EchoObserved     bool           `json:"echo_observed,omitempty"`
 	EchoedUnits      int            `json:"echoed_units,omitempty"`
 	EchoedHashes     []string       `json:"echoed_hashes,omitempty"`
 }
@@ -70,6 +71,10 @@ type TraceResponse struct {
 // TraceTurn pairs one outgoing request with its observed response.
 type TraceTurn struct {
 	TimeMS   int64         `json:"time_ms,omitempty"`
+	Provider string        `json:"provider,omitempty"`
+	Model    string        `json:"model,omitempty"`
+	API      string        `json:"api,omitempty"`
+	MDSLID   string        `json:"mdsl_id,omitempty"`
 	Request  TraceRequest  `json:"request"`
 	Response TraceResponse `json:"response"`
 }
@@ -163,7 +168,7 @@ func Audit(c Contract, turns []TraceTurn) AuditReport {
 
 		echoedUnits := req.EchoedUnits
 		echoedHashes := req.EchoedHashes
-		if echoedUnits == 0 && len(echoedHashes) == 0 {
+		if !req.EchoObserved && echoedUnits == 0 && len(echoedHashes) == 0 {
 			echoedUnits, echoedHashes = extractEchoedReasoning(req.Messages)
 		}
 

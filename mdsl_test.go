@@ -283,6 +283,35 @@ model "lab/later"   { limits { context: 10_000 tokens } }
 	if m := base.FindModelExact("deepseek-chat"); m != nil {
 		t.Fatalf("FindModelExact must not match alias deepseek-chat, got %+v", m.ID)
 	}
+
+	// 4. Non-existent qualified "provider/model" base MUST NOT silently resolve to another vendor.
+	badQualDoc, err := ParseSource("bad_qual.mdsl", `model "lab/test" { base: "missing-provider/deepseek-flash" }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := base.CloneWithOverlayStrict(badQualDoc); err == nil {
+		t.Fatal("CloneWithOverlayStrict must reject unknown qualified base missing-provider/deepseek-flash")
+	}
+
+	// 5. Audit must trust EchoObserved=true with EchoedUnits=0 and NOT emit false-positive P302.
+	ds := ResolveContract(base, ModelMeta{Provider: "deepseek", ID: "deepseek-flash", API: "openai-completions"})
+	rep := Audit(ds, []TraceTurn{{
+		Request: TraceRequest{
+			EchoObserved: true,
+			EchoedUnits:  0,
+			Messages: []TraceMessage{
+				{Role: "user", Blocks: []TraceBlock{{Type: "text", Text: "x"}}},
+				{Role: "assistant", Blocks: []TraceBlock{{Type: "thinking", Text: "old"}, {Type: "text", Text: "hi"}}},
+				{Role: "user", Blocks: []TraceBlock{{Type: "text", Text: "next"}}},
+			},
+		},
+		Response: TraceResponse{StopReason: "stop"},
+	}})
+	for _, d := range rep.Diagnostics {
+		if d.Code == "P302" {
+			t.Fatalf("unexpected P302 when EchoObserved=true and EchoedUnits=0: %+v", rep.Diagnostics)
+		}
+	}
 }
 
 func TestResolveContractExplainAndAudit(t *testing.T) {
