@@ -363,3 +363,41 @@ func TestResolveContractExplainAndAudit(t *testing.T) {
 		t.Fatalf("expected P301 diagnostic, got %+v", rep.Diagnostics)
 	}
 }
+
+func TestUnsupportedConstraintHandling(t *testing.T) {
+	src := `
+model "lab/c-test" {
+    protocols: [OpenAIChatCompletions]
+}
+
+constraint "require_budget" {
+    when: reasoning.budget > 0
+}
+`
+	doc, err := ParseSource("custom.mdsl", src)
+	if err != nil {
+		t.Fatalf("ParseSource: %v", err)
+	}
+	if len(doc.SkippedConstraints) != 1 || doc.SkippedConstraints[0].Name != "require_budget" || doc.SkippedConstraints[0].Source.File != "custom.mdsl" || doc.SkippedConstraints[0].Source.Line != 6 {
+		t.Fatalf("unexpected SkippedConstraints: %+v", doc.SkippedConstraints)
+	}
+
+	base, err := LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := base.CloneWithOverlayStrict(doc); err == nil || !strings.Contains(err.Error(), "require_budget") || !strings.Contains(err.Error(), "custom.mdsl:6") {
+		t.Fatalf("expected strict overlay error referencing constraint name and location, got %v", err)
+	}
+
+	nonStrict := base.CloneWithOverlay(doc)
+	var foundWarn bool
+	for _, d := range nonStrict.Validate() {
+		if d.Code == "W2004" && d.Severity == "warning" && strings.Contains(d.Message, "require_budget") && strings.Contains(d.Message, "custom.mdsl:6") {
+			foundWarn = true
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected W2004 warning on non-strict overlay, got %+v", nonStrict.Validate())
+	}
+}

@@ -194,6 +194,7 @@ func CompileDocuments(docs ...*Document) (*Catalog, error) {
 	enums := map[string][]string{}
 	protocols := map[string]*Protocol{}
 	var entries []overlayModelEntry
+	var skipped []SkippedConstraint
 	for _, doc := range docs {
 		if doc == nil {
 			continue
@@ -211,8 +212,9 @@ func CompileDocuments(docs ...*Document) (*Catalog, error) {
 				custom: false,
 			})
 		}
+		skipped = append(skipped, doc.SkippedConstraints...)
 	}
-	return resolveCatalogOverlay(nil, enums, protocols, entries, true)
+	return resolveCatalogOverlay(nil, enums, protocols, entries, skipped, true)
 }
 
 func resolveCatalogOverlay(
@@ -220,6 +222,7 @@ func resolveCatalogOverlay(
 	enums map[string][]string,
 	protocols map[string]*Protocol,
 	entries []overlayModelEntry,
+	skipped []SkippedConstraint,
 	strict bool,
 ) (*Catalog, error) {
 	out := &Catalog{
@@ -241,6 +244,33 @@ func resolveCatalogOverlay(
 			cp := *v
 			out.Models[k] = &cp
 		}
+	}
+	for _, sc := range skipped {
+		label := sc.Name
+		if label == "" {
+			label = "<anonymous>"
+		}
+		loc := sc.Source.File
+		if sc.Source.Line > 0 {
+			if loc != "" {
+				loc = fmt.Sprintf("%s:%d", loc, sc.Source.Line)
+			} else {
+				loc = fmt.Sprintf("line %d", sc.Source.Line)
+			}
+		}
+		msg := fmt.Sprintf("unsupported top-level constraint %q", label)
+		if loc != "" {
+			msg = fmt.Sprintf("%s: %s", loc, msg)
+		}
+		msg += " (constraint evaluation is not implemented)"
+		if strict {
+			return nil, fmt.Errorf("mdsl[E2004]: %s", msg)
+		}
+		out.diagnostics = append(out.diagnostics, Diagnostic{
+			Code:     "W2004",
+			Severity: "warning",
+			Message:  msg,
+		})
 	}
 	for k, v := range enums {
 		out.Enums[k] = slices.Clone(v)
@@ -391,20 +421,21 @@ func LoadWithDirs(modelsDir, subsDir string) (*Catalog, error) {
 	enums := map[string][]string{}
 	protocols := map[string]*Protocol{}
 	var entries []overlayModelEntry
+	var skipped []SkippedConstraint
 	if strings.TrimSpace(modelsDir) != "" {
-		if err := collectOverridesDir(modelsDir, false, enums, protocols, &entries); err != nil {
+		if err := collectOverridesDir(modelsDir, false, enums, protocols, &entries, &skipped); err != nil {
 			return nil, err
 		}
 	}
 	if strings.TrimSpace(subsDir) != "" {
-		if err := collectOverridesDir(subsDir, true, enums, protocols, &entries); err != nil {
+		if err := collectOverridesDir(subsDir, true, enums, protocols, &entries, &skipped); err != nil {
 			return nil, err
 		}
 	}
-	if len(enums) == 0 && len(protocols) == 0 && len(entries) == 0 {
+	if len(enums) == 0 && len(protocols) == 0 && len(entries) == 0 && len(skipped) == 0 {
 		return base, nil
 	}
-	return resolveCatalogOverlay(base, enums, protocols, entries, true)
+	return resolveCatalogOverlay(base, enums, protocols, entries, skipped, true)
 }
 
 // LoadIRJSON decodes an MDSL IR JSON document into a Catalog.
@@ -465,25 +496,26 @@ func (c *Catalog) CloneWithOverlay(docs ...*Document) *Catalog {
 	if c == nil && len(docs) == 0 {
 		return nil
 	}
-	enums, protocols, entries := collectDocsOverlay(docs...)
-	out, _ := resolveCatalogOverlay(c, enums, protocols, entries, false)
+	enums, protocols, entries, skipped := collectDocsOverlay(docs...)
+	out, _ := resolveCatalogOverlay(c, enums, protocols, entries, skipped, false)
 	return out
 }
 
 // CloneWithOverlayStrict returns a cloned Catalog with additional parsed Documents overlaid,
-// failing immediately on missing `base:` references or inheritance cycles.
+// failing immediately on missing `base:` references, inheritance cycles, or unsupported top-level constraints.
 func (c *Catalog) CloneWithOverlayStrict(docs ...*Document) (*Catalog, error) {
 	if c == nil && len(docs) == 0 {
 		return nil, nil
 	}
-	enums, protocols, entries := collectDocsOverlay(docs...)
-	return resolveCatalogOverlay(c, enums, protocols, entries, true)
+	enums, protocols, entries, skipped := collectDocsOverlay(docs...)
+	return resolveCatalogOverlay(c, enums, protocols, entries, skipped, true)
 }
 
-func collectDocsOverlay(docs ...*Document) (map[string][]string, map[string]*Protocol, []overlayModelEntry) {
+func collectDocsOverlay(docs ...*Document) (map[string][]string, map[string]*Protocol, []overlayModelEntry, []SkippedConstraint) {
 	enums := map[string][]string{}
 	protocols := map[string]*Protocol{}
 	var entries []overlayModelEntry
+	var skipped []SkippedConstraint
 	for _, doc := range docs {
 		if doc == nil {
 			continue
@@ -501,8 +533,9 @@ func collectDocsOverlay(docs ...*Document) (map[string][]string, map[string]*Pro
 				custom: true,
 			})
 		}
+		skipped = append(skipped, doc.SkippedConstraints...)
 	}
-	return enums, protocols, entries
+	return enums, protocols, entries, skipped
 }
 
 func collectOverridesDir(
@@ -511,6 +544,7 @@ func collectOverridesDir(
 	enums map[string][]string,
 	protocols map[string]*Protocol,
 	entries *[]overlayModelEntry,
+	skipped *[]SkippedConstraint,
 ) error {
 	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
@@ -588,6 +622,7 @@ func collectOverridesDir(
 				scopedOnly: scopedModels,
 			})
 		}
+		*skipped = append(*skipped, doc.SkippedConstraints...)
 	}
 	return nil
 }

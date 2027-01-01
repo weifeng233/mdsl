@@ -13,21 +13,29 @@ type SourceLoc struct {
 	Line int    `json:"line,omitempty"`
 }
 
+// SkippedConstraint records a parsed top-level `constraint` block whose
+// runtime expression evaluation is not implemented yet.
+type SkippedConstraint struct {
+	Name   string    `json:"name,omitempty"`
+	Source SourceLoc `json:"source,omitempty"`
+}
+
 // Document represents the parsed AST/IR entries of a single .mdsl source file.
 type Document struct {
-	Path            string
-	Imports         []string
-	Enums           map[string][]string
-	Protocols       map[string]*Protocol
-	ProtocolOrder   []string
-	Registries      map[string]*Registry
-	RegistryOrder   []string
-	Policies        map[string]*Policy
-	PolicyOrder     []string
-	Models          map[string]*Model
-	ModelOrder      []string
-	RawModelBlocks  map[string]string // model ID -> raw block text (including leading /// doc)
-	RawModelSection string            // all model blocks concatenated in original order
+	Path               string
+	Imports            []string
+	Enums              map[string][]string
+	Protocols          map[string]*Protocol
+	ProtocolOrder      []string
+	Registries         map[string]*Registry
+	RegistryOrder      []string
+	Policies           map[string]*Policy
+	PolicyOrder        []string
+	Models             map[string]*Model
+	ModelOrder         []string
+	SkippedConstraints []SkippedConstraint
+	RawModelBlocks     map[string]string // model ID -> raw block text (including leading /// doc)
+	RawModelSection    string            // all model blocks concatenated in original order
 }
 
 // Registry represents a parsed `registry "<id>" { ... }` block.
@@ -475,12 +483,17 @@ func (p *parser) parseDocument() (*Document, error) {
 				}
 			}
 		case "constraint":
+			cname := ""
 			if p.peek().kind == tokIdent || p.peek().kind == tokString {
-				p.next()
+				cname = p.next().val
 			}
 			if err := p.skipBalancedBlock(); err != nil {
 				return nil, err
 			}
+			doc.SkippedConstraints = append(doc.SkippedConstraints, SkippedConstraint{
+				Name:   cname,
+				Source: SourceLoc{File: p.path, Line: kw.line},
+			})
 		default:
 			return nil, fmt.Errorf("line %d: unknown top-level keyword %q", kw.line, kw.val)
 		}
