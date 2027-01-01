@@ -136,10 +136,11 @@ type Catalog struct {
 	Protocols map[string]*Protocol
 	Models    map[string]*Model
 
-	exact      map[string]string
-	normalized map[string]string
-	aliases    map[string]string
-	sortedIDs  []string
+	diagnostics []Diagnostic
+	exact       map[string]string
+	normalized  map[string]string
+	aliases     map[string]string
+	sortedIDs   []string
 }
 
 // LoadEmbedded compiles and returns the built-in MDSL catalog directly from
@@ -181,90 +182,192 @@ func LoadFS(fsys fs.FS, dir string) (*Catalog, error) {
 	return CompileDocuments(docs...)
 }
 
+type overlayModelEntry struct {
+	id         string
+	model      *Model
+	custom     bool
+	scopedOnly bool
+}
+
 // CompileDocuments merges parsed MDSL documents into a resolved Catalog.
 func CompileDocuments(docs ...*Document) (*Catalog, error) {
-	cat := &Catalog{
-		Version:   MDSLVersion,
-		Enums:     map[string][]string{},
-		Protocols: map[string]*Protocol{},
-		Models:    map[string]*Model{},
-	}
-	rawModels := map[string]*Model{}
-	var order []string
+	enums := map[string][]string{}
+	protocols := map[string]*Protocol{}
+	var entries []overlayModelEntry
 	for _, doc := range docs {
 		if doc == nil {
 			continue
 		}
 		for k, v := range doc.Enums {
-			cat.Enums[k] = slices.Clone(v)
+			enums[k] = slices.Clone(v)
 		}
 		for _, pid := range doc.ProtocolOrder {
-			p := doc.Protocols[pid]
-			cat.Protocols[pid] = p
+			protocols[pid] = doc.Protocols[pid]
 		}
 		for _, mid := range doc.ModelOrder {
-			m := doc.Models[mid]
-			cp := *m
-			cp.Custom = false
-			if _, exists := rawModels[mid]; !exists {
-				order = append(order, mid)
+			entries = append(entries, overlayModelEntry{
+				id:     mid,
+				model:  doc.Models[mid],
+				custom: false,
+			})
+		}
+	}
+	return resolveCatalogOverlay(nil, enums, protocols, entries, true)
+}
+
+func resolveCatalogOverlay(
+	base *Catalog,
+	enums map[string][]string,
+	protocols map[string]*Protocol,
+	entries []overlayModelEntry,
+	strict bool,
+) (*Catalog, error) {
+	out := &Catalog{
+		Version:   MDSLVersion,
+		Enums:     map[string][]string{},
+		Protocols: map[string]*Protocol{},
+		Models:    map[string]*Model{},
+	}
+	if base != nil {
+		out.Version = base.Version
+		out.diagnostics = slices.Clone(base.diagnostics)
+		for k, v := range base.Enums {
+			out.Enums[k] = slices.Clone(v)
+		}
+		for k, v := range base.Protocols {
+			out.Protocols[k] = v
+		}
+		for k, v := range base.Models {
+			cp := *v
+			out.Models[k] = &cp
+		}
+	}
+	for k, v := range enums {
+		out.Enums[k] = slices.Clone(v)
+	}
+	for k, v := range protocols {
+		out.Protocols[k] = v
+	}
+
+	rawModels := map[string]*Model{}
+	var order []string
+	for _, ent := range entries {
+		if ent.model == nil {
+			continue
+		}
+		cp := *ent.model
+		if cp.ID == "" {
+			cp.ID = ent.id
+		}
+		cp.Custom = ent.custom
+		cp.ScopedOnly = ent.scopedOnly
+		if prev, exists := rawModels[ent.id]; exists {
+			if strings.TrimSpace(cp.Base) == "" && prev.Base != "" {
+				cp.Base = prev.Base
 			}
-			rawModels[mid] = &cp
+			cp.Map = DeepMergeNode(prev.Map, cp.Map)
+			if len(cp.Protocols) == 0 {
+				cp.Protocols = slices.Clone(prev.Protocols)
+			}
+			if cp.Doc == "" {
+				cp.Doc = prev.Doc
+			}
+			if cp.Source.File == "" {
+				cp.Source = prev.Source
+			}
+			if prev.ScopedOnly {
+				cp.ScopedOnly = true
+			}
+			rawModels[ent.id] = &cp
+		} else {
+			order = append(order, ent.id)
+			rawModels[ent.id] = &cp
 		}
 	}
 
-	// Resolve `base:` inheritance with cycle detection (multi-hop supported).
 	resolved := map[string]*Model{}
 	visiting := map[string]bool{}
-	var resolve func(id string) (*Model, error)
-	resolve = func(id string) (*Model, error) {
+	var resolve func(id string) (*Model, string, error)
+	resolve = func(id string) (*Model, string, error) {
 		if m, ok := resolved[id]; ok {
-			return m, nil
+			return m, "", nil
 		}
-		raw, ok := rawModels[id]
-		if !ok {
-			return nil, fmt.Errorf("mdsl: unknown base model %q", id)
+		raw, inOverlay := rawModels[id]
+		if !inOverlay {
+			if existing, ok := out.Models[id]; ok {
+				return existing, "", nil
+			}
+			if base != nil {
+				if aliasHit := base.FindModel(id); aliasHit != nil {
+					return aliasHit, "", nil
+				}
+			}
+			return nil, "E2001", fmt.Errorf("mdsl: unknown base model %q", id)
 		}
 		if visiting[id] {
-			return nil, fmt.Errorf("mdsl: inheritance cycle involving %q", id)
+			return nil, "E2003", fmt.Errorf("mdsl: inheritance cycle involving %q", id)
 		}
 		visiting[id] = true
 		defer delete(visiting, id)
 
-		out := *raw
+		mOut := *raw
 		baseID := strings.TrimSpace(raw.Base)
 		if baseID == "" && raw.Map != nil {
 			baseID = strings.TrimSpace(raw.Map.Get("base").AsString())
 		}
 		if baseID != "" {
-			parent, err := resolve(baseID)
+			parent, diagCode, err := resolve(baseID)
 			if err != nil {
-				return nil, fmt.Errorf("model %q: %w", id, err)
+				locPrefix := ""
+				if raw.Source.File != "" {
+					locPrefix = raw.Source.File + ": "
+				}
+				wrapped := fmt.Errorf("%smodel %q: %w", locPrefix, id, err)
+				if strict {
+					return nil, diagCode, wrapped
+				}
+				if diagCode == "" {
+					diagCode = "E2001"
+				}
+				out.diagnostics = append(out.diagnostics, Diagnostic{
+					Code:     diagCode,
+					Severity: "error",
+					Message:  wrapped.Error(),
+				})
+				resolved[id] = &mOut
+				return &mOut, "", nil
 			}
-			// Never inherit parent's aliases.
 			parentMap := stripMapKey(parent.Map, "aliases")
-			out.Base = baseID
-			out.Map = DeepMergeNode(parentMap, raw.Map)
-			if out.Doc == "" {
-				out.Doc = parent.Doc
+			mOut.Base = baseID
+			mOut.Map = DeepMergeNode(parentMap, raw.Map)
+			if mOut.Doc == "" {
+				mOut.Doc = parent.Doc
 			}
-			if len(out.Protocols) == 0 {
-				out.Protocols = slices.Clone(parent.Protocols)
+			if len(mOut.Protocols) == 0 {
+				mOut.Protocols = slices.Clone(parent.Protocols)
+			}
+		} else if existing, ok := out.Models[id]; ok {
+			mOut.Map = DeepMergeNode(existing.Map, raw.Map)
+			if mOut.Doc == "" {
+				mOut.Doc = existing.Doc
+			}
+			if len(mOut.Protocols) == 0 {
+				mOut.Protocols = slices.Clone(existing.Protocols)
 			}
 		}
-		resolved[id] = &out
-		return &out, nil
+		resolved[id] = &mOut
+		return &mOut, "", nil
 	}
 
 	for _, id := range order {
-		m, err := resolve(id)
+		m, _, err := resolve(id)
 		if err != nil {
 			return nil, err
 		}
-		cat.Models[id] = m
+		out.Models[id] = m
 	}
-	cat.rebuildIndexes()
-	return cat, nil
+	out.rebuildIndexes()
+	return out, nil
 }
 
 // LoadWithOverrides loads the embedded catalog and overlays `.ir.json`/`.mdsl` files from modelsDir.
@@ -274,23 +377,27 @@ func LoadWithOverrides(modelsDir string) (*Catalog, error) {
 
 // LoadWithDirs loads the embedded catalog and overlays modelsDir (global) then subsDir (scoped).
 func LoadWithDirs(modelsDir, subsDir string) (*Catalog, error) {
-	cat, err := LoadEmbedded()
+	base, err := LoadEmbedded()
 	if err != nil {
 		return nil, err
 	}
+	enums := map[string][]string{}
+	protocols := map[string]*Protocol{}
+	var entries []overlayModelEntry
 	if strings.TrimSpace(modelsDir) != "" {
-		if err := cat.applyOverridesDir(modelsDir, false); err != nil {
+		if err := collectOverridesDir(modelsDir, false, enums, protocols, &entries); err != nil {
 			return nil, err
 		}
-		cat.rebuildIndexes()
 	}
 	if strings.TrimSpace(subsDir) != "" {
-		if err := cat.applyOverridesDir(subsDir, true); err != nil {
+		if err := collectOverridesDir(subsDir, true, enums, protocols, &entries); err != nil {
 			return nil, err
 		}
-		cat.rebuildIndexes()
 	}
-	return cat, nil
+	if len(enums) == 0 && len(protocols) == 0 && len(entries) == 0 {
+		return base, nil
+	}
+	return resolveCatalogOverlay(base, enums, protocols, entries, true)
 }
 
 // LoadIRJSON decodes an MDSL IR JSON document into a Catalog.
@@ -344,50 +451,61 @@ func (c *Catalog) ToIRDocument() IRDocument {
 	}
 }
 
-// CloneWithOverlay returns a shallow-cloned Catalog with additional parsed Documents overlaid,
-// resolving `base:` inheritance against the catalog and earlier documents without mutating c.
+// CloneWithOverlay returns a cloned Catalog with additional parsed Documents overlaid,
+// resolving `base:` inheritance in dependency order without mutating c.
+// Inheritance errors (missing base or cycle) are recorded as Validate() diagnostics.
 func (c *Catalog) CloneWithOverlay(docs ...*Document) *Catalog {
 	if c == nil && len(docs) == 0 {
 		return nil
 	}
-	out := &Catalog{
-		Version:   MDSLVersion,
-		Enums:     map[string][]string{},
-		Protocols: map[string]*Protocol{},
-		Models:    map[string]*Model{},
+	enums, protocols, entries := collectDocsOverlay(docs...)
+	out, _ := resolveCatalogOverlay(c, enums, protocols, entries, false)
+	return out
+}
+
+// CloneWithOverlayStrict returns a cloned Catalog with additional parsed Documents overlaid,
+// failing immediately on missing `base:` references or inheritance cycles.
+func (c *Catalog) CloneWithOverlayStrict(docs ...*Document) (*Catalog, error) {
+	if c == nil && len(docs) == 0 {
+		return nil, nil
 	}
-	if c != nil {
-		out.Version = c.Version
-		for k, v := range c.Enums {
-			out.Enums[k] = slices.Clone(v)
-		}
-		for k, v := range c.Protocols {
-			out.Protocols[k] = v
-		}
-		for k, v := range c.Models {
-			cp := *v
-			out.Models[k] = &cp
-		}
-		out.rebuildIndexes()
-	}
+	enums, protocols, entries := collectDocsOverlay(docs...)
+	return resolveCatalogOverlay(c, enums, protocols, entries, true)
+}
+
+func collectDocsOverlay(docs ...*Document) (map[string][]string, map[string]*Protocol, []overlayModelEntry) {
+	enums := map[string][]string{}
+	protocols := map[string]*Protocol{}
+	var entries []overlayModelEntry
 	for _, doc := range docs {
 		if doc == nil {
 			continue
 		}
+		for k, v := range doc.Enums {
+			enums[k] = slices.Clone(v)
+		}
 		for _, pid := range doc.ProtocolOrder {
-			out.Protocols[pid] = doc.Protocols[pid]
+			protocols[pid] = doc.Protocols[pid]
 		}
 		for _, id := range doc.ModelOrder {
-			out.mergeOverrideModel(id, doc.Models[id], false)
-			out.rebuildIndexes()
+			entries = append(entries, overlayModelEntry{
+				id:     id,
+				model:  doc.Models[id],
+				custom: true,
+			})
 		}
 	}
-	out.rebuildIndexes()
-	return out
+	return enums, protocols, entries
 }
 
-func (c *Catalog) applyOverridesDir(dir string, scopedModels bool) error {
-	entries, err := os.ReadDir(dir)
+func collectOverridesDir(
+	dir string,
+	scopedModels bool,
+	enums map[string][]string,
+	protocols map[string]*Protocol,
+	entries *[]overlayModelEntry,
+) error {
+	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -395,7 +513,7 @@ func (c *Catalog) applyOverridesDir(dir string, scopedModels bool) error {
 		return fmt.Errorf("read mdsl dir %s: %w", dir, err)
 	}
 	var irFiles, mdslFiles []string
-	for _, e := range entries {
+	for _, e := range dirEntries {
 		if e.IsDir() {
 			continue
 		}
@@ -417,14 +535,27 @@ func (c *Catalog) applyOverridesDir(dir string, scopedModels bool) error {
 		if err := json.Unmarshal(raw, &doc); err != nil {
 			return fmt.Errorf("parse override %s: %w", f, err)
 		}
+		for k, v := range doc.Enums {
+			enums[k] = slices.Clone(v)
+		}
 		for name, p := range doc.Protocols {
 			if p.Name == "" {
 				p.Name = name
 			}
-			c.Protocols[name] = p
+			protocols[name] = p
 		}
-		for id, m := range doc.Models {
-			c.mergeOverrideModel(id, m, scopedModels)
+		ids := make([]string, 0, len(doc.Models))
+		for id := range doc.Models {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			*entries = append(*entries, overlayModelEntry{
+				id:         id,
+				model:      doc.Models[id],
+				custom:     true,
+				scopedOnly: scopedModels,
+			})
 		}
 	}
 	for _, f := range mdslFiles {
@@ -436,68 +567,22 @@ func (c *Catalog) applyOverridesDir(dir string, scopedModels bool) error {
 		if err != nil {
 			return fmt.Errorf("parse mdsl %s: %w", f, err)
 		}
+		for k, v := range doc.Enums {
+			enums[k] = slices.Clone(v)
+		}
 		for _, pid := range doc.ProtocolOrder {
-			c.Protocols[pid] = doc.Protocols[pid]
+			protocols[pid] = doc.Protocols[pid]
 		}
 		for _, id := range doc.ModelOrder {
-			c.mergeOverrideModel(id, doc.Models[id], scopedModels)
+			*entries = append(*entries, overlayModelEntry{
+				id:         id,
+				model:      doc.Models[id],
+				custom:     true,
+				scopedOnly: scopedModels,
+			})
 		}
 	}
 	return nil
-}
-
-func (c *Catalog) mergeOverrideModel(id string, m *Model, scopedOnly bool) {
-	if m == nil {
-		return
-	}
-	cp := *m
-	if cp.ID == "" {
-		cp.ID = id
-	}
-	baseID := strings.TrimSpace(cp.Base)
-	if baseID == "" && cp.Map != nil {
-		baseID = strings.TrimSpace(cp.Map.Get("base").AsString())
-	}
-	if baseID != "" {
-		if baseModel := c.FindModel(baseID); baseModel != nil {
-			parentMap := stripMapKey(baseModel.Map, "aliases")
-			merged := &Model{
-				ID:         cp.ID,
-				Base:       baseID,
-				Doc:        cp.Doc,
-				Source:     cp.Source,
-				Protocols:  cp.Protocols,
-				Map:        DeepMergeNode(parentMap, cp.Map),
-				Custom:     true,
-				ScopedOnly: scopedOnly,
-			}
-			if merged.Doc == "" {
-				merged.Doc = baseModel.Doc
-			}
-			if len(merged.Protocols) == 0 {
-				merged.Protocols = slices.Clone(baseModel.Protocols)
-			}
-			c.Models[id] = merged
-			return
-		}
-	}
-	if existing, ok := c.Models[id]; ok {
-		existing.Map = DeepMergeNode(existing.Map, cp.Map)
-		existing.Custom = true
-		if scopedOnly {
-			existing.ScopedOnly = true
-		}
-		if len(cp.Protocols) > 0 {
-			existing.Protocols = slices.Clone(cp.Protocols)
-		}
-		if cp.Doc != "" {
-			existing.Doc = cp.Doc
-		}
-	} else {
-		cp.Custom = true
-		cp.ScopedOnly = scopedOnly
-		c.Models[id] = &cp
-	}
 }
 
 func (c *Catalog) rebuildIndexes() {
@@ -587,6 +672,22 @@ func (c *Catalog) ProtocolBindings(protocolName string) map[string]bool {
 		return map[string]bool{}
 	}
 	return c.Protocols[protocolName].BoundFeatures()
+}
+
+// FindModelExact resolves a model strictly by its exact canonical ID (case-insensitive)
+// without falling back to bare names, aliases, or prefix heuristics.
+func (c *Catalog) FindModelExact(id string) *Model {
+	if c == nil || strings.TrimSpace(id) == "" {
+		return nil
+	}
+	if m, ok := c.Models[id]; ok {
+		return m
+	}
+	low := strings.ToLower(strings.TrimSpace(id))
+	if cid, ok := c.exact[low]; ok {
+		return c.Models[cid]
+	}
+	return nil
 }
 
 // FindModel resolves a single model identifier (full ID, short name, alias,
@@ -1095,6 +1196,7 @@ func (c *Catalog) Validate() []Diagnostic {
 	if c == nil {
 		return diags
 	}
+	diags = append(diags, c.diagnostics...)
 	add := func(code, sev, msg string) {
 		diags = append(diags, Diagnostic{Code: code, Severity: sev, Message: msg})
 	}

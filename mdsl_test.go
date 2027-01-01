@@ -60,17 +60,17 @@ func TestFindModelAndMultiSegmentPaths(t *testing.T) {
 		t.Fatalf("LoadEmbedded: %v", err)
 	}
 	cases := map[string]string{
-		"claude-opus-5-6":                                "anthropic/claude-opus-5-6",
-		"accounts/fireworks/models/kimi-k3p2-flash":      "moonshot/kimi-k3-2-flash",
-		"accounts/fireworks/models/kimi-k3p1-pro":        "moonshot/kimi-k3-1-pro",
-		"accounts/fireworks/models/glm-5p3-flash":        "zhipu/glm-5-3-flash",
-		"accounts/fireworks/models/minimax-m4":           "minimax/MiniMax-M4",
-		"accounts/fireworks/models/minimax-m3p1-flash":   "minimax/MiniMax-M3-1-Flash",
-		"glm-5.4":                                        "zhipu/glm-5-4",
-		"qwen4-max":                                      "alibaba/qwen4-max",
-		"qwen3.8-flash":                                  "alibaba/qwen3-8-flash",
-		"deepseek/deepseek-v4.1-flash-1214":              "deepseek/deepseek-flash",
-		"openai/gpt-6-3-astra":                           "openai/gpt-6-3-astra",
+		"claude-opus-5-6": "anthropic/claude-opus-5-6",
+		"accounts/fireworks/models/kimi-k3p2-flash":    "moonshot/kimi-k3-2-flash",
+		"accounts/fireworks/models/kimi-k3p1-pro":      "moonshot/kimi-k3-1-pro",
+		"accounts/fireworks/models/glm-5p3-flash":      "zhipu/glm-5-3-flash",
+		"accounts/fireworks/models/minimax-m4":         "minimax/MiniMax-M4",
+		"accounts/fireworks/models/minimax-m3p1-flash": "minimax/MiniMax-M3-1-Flash",
+		"glm-5.4":                           "zhipu/glm-5-4",
+		"qwen4-max":                         "alibaba/qwen4-max",
+		"qwen3.8-flash":                     "alibaba/qwen3-8-flash",
+		"deepseek/deepseek-v4.1-flash-1214": "deepseek/deepseek-flash",
+		"openai/gpt-6-3-astra":              "openai/gpt-6-3-astra",
 	}
 	for in, want := range cases {
 		m := cat.FindModel(in)
@@ -184,6 +184,104 @@ model "trochili/deepseek" {
 	}
 	if ctx, _ := cm.Map.Get("limits.context").AsInt(); ctx != 600000 {
 		t.Fatalf("expected overlaid context 600000, got %d", ctx)
+	}
+}
+
+func TestUnifiedInheritanceResolutionAndExactLookup(t *testing.T) {
+	base, err := LoadEmbedded()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Child declared before parent must inherit identically across CompileDocuments, CloneWithOverlay(Strict), and LoadWithDirs.
+	forwardSrc := `
+model "lab/derived" { base: "lab/later" }
+model "lab/later"   { limits { context: 10_000 tokens } }
+`
+	docForward, err := ParseSource("forward.mdsl", forwardSrc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cCompiled, err := CompileDocuments(docForward)
+	if err != nil {
+		t.Fatalf("CompileDocuments forward ref: %v", err)
+	}
+	cOverlay := base.CloneWithOverlay(docForward)
+	cStrict, err := base.CloneWithOverlayStrict(docForward)
+	if err != nil {
+		t.Fatalf("CloneWithOverlayStrict forward ref: %v", err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "forward.mdsl"), []byte(forwardSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cDir, err := LoadWithDirs(dir, "")
+	if err != nil {
+		t.Fatalf("LoadWithDirs forward ref: %v", err)
+	}
+	for name, cat := range map[string]*Catalog{
+		"compile": cCompiled,
+		"overlay": cOverlay,
+		"strict":  cStrict,
+		"dir":     cDir,
+	} {
+		ctx, _ := cat.Models["lab/derived"].Map.Get("limits.context").AsInt()
+		if ctx != 10000 {
+			t.Fatalf("%s: expected derived context=10000, got %d", name, ctx)
+		}
+		if diags := cat.Validate(); len(diags) != 0 {
+			t.Fatalf("%s: unexpected diagnostics: %+v", name, diags)
+		}
+	}
+
+	// 2. Missing parent and inheritance cycle must be rejected consistently.
+	for _, tc := range []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"missing-base", `model "lab/derived" { base: "lab/missing" }`, "E2001"},
+		{"cycle", `model "lab/a" { base: "lab/b" } model "lab/b" { base: "lab/a" }`, "E2003"},
+	} {
+		d, err := ParseSource(tc.name+".mdsl", tc.src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CompileDocuments(d); err == nil {
+			t.Fatalf("%s: expected CompileDocuments error", tc.name)
+		}
+		if _, err := base.CloneWithOverlayStrict(d); err == nil {
+			t.Fatalf("%s: expected CloneWithOverlayStrict error", tc.name)
+		}
+		ov := base.CloneWithOverlay(d)
+		diags := ov.Validate()
+		found := false
+		for _, dg := range diags {
+			if dg.Code == tc.want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s: expected Validate diagnostic %s, got %+v", tc.name, tc.want, diags)
+		}
+		badDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(badDir, "bad.mdsl"), []byte(tc.src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadWithDirs(badDir, ""); err == nil {
+			t.Fatalf("%s: expected LoadWithDirs error", tc.name)
+		}
+	}
+
+	// 3. FindModelExact must never fall back to bare names or aliases.
+	if m := base.FindModelExact("deepseek/deepseek-flash"); m == nil {
+		t.Fatal("FindModelExact should match exact ID deepseek/deepseek-flash")
+	}
+	if m := base.FindModelExact("a/deepseek-chat"); m != nil {
+		t.Fatalf("FindModelExact must not guess alias for a/deepseek-chat, got %+v", m.ID)
+	}
+	if m := base.FindModelExact("deepseek-chat"); m != nil {
+		t.Fatalf("FindModelExact must not match alias deepseek-chat, got %+v", m.ID)
 	}
 }
 
